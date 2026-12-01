@@ -39,6 +39,25 @@ def _parse_macros(content: str) -> dict | None:
     return {"kcal": kcal, "protein_g": protein, "fat_g": fat, "carbs_g": carbs}
 
 
+def food_totals(db: Database, entries: list[dict]) -> dict | None:
+    """Sum parsed macros across food entries, net of any negations against them.
+    `entries` need "id" and "content". None if none are estimable. Takes a bare
+    Database so read-only callers (the MCP server) can use it without a Logs."""
+    parsed = [(e["id"], m) for e in entries if (m := _parse_macros(e["content"]))]
+    if not parsed:
+        return None
+    totals = {
+        k: sum(m[k] for _, m in parsed)
+        for k in ("kcal", "protein_g", "fat_g", "carbs_g")
+    }
+    for n in db.food_negations_for_entry_ids([eid for eid, _ in parsed]):
+        totals["kcal"] += n["kcal_delta"]
+        totals["protein_g"] += n["protein_delta"]
+        totals["fat_g"] += n["fat_delta"]
+        totals["carbs_g"] += n["carbs_delta"]
+    return totals
+
+
 # Mirrors the format written by time_handlers._time_log_content, e.g.
 # "reviewing contract — 2h 30m [project: acme]" or "deep work — 45m". Anchored to
 # the end of the string so a stray em-dash inside a real description can't false-match.
@@ -779,20 +798,7 @@ class Logs:
     def food_totals_for_entries(self, entries: list[dict]) -> dict | None:
         """Sum parsed macros across food entries, net of any negations against
         them. `entries` need "id" and "content". None if none are estimable."""
-        parsed = [(e["id"], m) for e in entries if (m := _parse_macros(e["content"]))]
-        if not parsed:
-            return None
-        totals = {
-            k: sum(m[k] for _, m in parsed)
-            for k in ("kcal", "protein_g", "fat_g", "carbs_g")
-        }
-        negations = self.db.food_negations_for_entry_ids([eid for eid, _ in parsed])
-        for n in negations:
-            totals["kcal"] += n["kcal_delta"]
-            totals["protein_g"] += n["protein_delta"]
-            totals["fat_g"] += n["fat_delta"]
-            totals["carbs_g"] += n["carbs_delta"]
-        return totals
+        return food_totals(self.db, entries)
 
     # --- Food macro persistence ---
 

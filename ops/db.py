@@ -133,13 +133,33 @@ CREATE INDEX IF NOT EXISTS idx_food_negations_ref ON food_negations(ref_entry_id
 
 
 class Database:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, read_only: bool = False):
+        """`read_only=True` opens the file with SQLite's `mode=ro` and skips schema
+        creation/migrations — for readers in another process (the MCP server) that
+        must never write. Read-only is enforced at the connection, not the file
+        system: a WAL reader still needs write access to the `-shm` file, so the
+        DB directory itself must stay writable (don't mount it `:ro` in Docker)."""
         self.path = db_path
+        self.read_only = read_only
         self._local = threading.local()
-        self._init()
+        if not read_only:
+            self._init()
 
     def _conn(self) -> sqlite3.Connection:
         if not hasattr(self._local, "conn") or self._local.conn is None:
+            if self.read_only:
+                # Any INSERT/UPDATE/DELETE/DDL on this connection raises
+                # sqlite3.OperationalError("attempt to write a readonly database").
+                conn = sqlite3.connect(
+                    f"file:{self.path}?mode=ro",
+                    uri=True,
+                    check_same_thread=False,
+                    timeout=30.0,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=30000")
+                self._local.conn = conn
+                return conn
             # WAL + a generous busy timeout so concurrent writers (bot handlers,
             # scheduled jobs, incoming metrics) wait for the lock instead of
             # failing with "database is locked" and silently dropping the write.
