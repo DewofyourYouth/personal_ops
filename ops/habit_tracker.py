@@ -79,20 +79,30 @@ def load_habit_logs(logs: Logs, days: int = 400) -> dict[str, list[str]]:
     missed_last_due_day to batch many habits' lookbacks into a single read instead
     of one file open per day per habit.
     """
-    start = date.today() - timedelta(days=days)
+    return load_habit_logs_from_db(logs.db, days)
+
+
+def load_habit_logs_from_db(
+    db, days: int = 400, today: date | None = None
+) -> dict[str, list[str]]:
+    """load_habit_logs against a bare Database — so read-only callers (the MCP
+    server) that have no Logs instance share the exact same projection.
+    `today` pins the window's end (defaults to date.today())."""
+    end = today or date.today()
+    start = end - timedelta(days=days)
     by_day: dict[str, list[str]] = {}
-    for r in logs.db.entries_for_range(start, date.today()):
+    for r in db.entries_for_range(start, end):
         if r["tag"] == "habit":
             by_day.setdefault(r["date"], []).append(r["content"].strip().lower())
     tables = {
         row["name"]
-        for row in logs.db.query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        for row in db.query("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
     if "habitify_completions" in tables:
-        for row in logs.db.query(
+        for row in db.query(
             "SELECT date, habit FROM habitify_completions "
             "WHERE date >= ? AND date <= ?",
-            (start.isoformat(), date.today().isoformat()),
+            (start.isoformat(), end.isoformat()),
         ):
             values = by_day.setdefault(row["date"], [])
             habit = row["habit"].strip().lower()
@@ -102,10 +112,12 @@ def load_habit_logs(logs: Logs, days: int = 400) -> dict[str, list[str]]:
 
 
 def _logged_for(
-    logs: Logs, d: date, logged_by_day: dict[str, list[str]] | None
+    logs: Logs | None, d: date, logged_by_day: dict[str, list[str]] | None
 ) -> list[str]:
     if logged_by_day is not None:
         return logged_by_day.get(d.isoformat(), [])
+    if logs is None:
+        raise ValueError("pass either logs or a precomputed logged_by_day")
     return _logged_on(logs, d)
 
 
@@ -129,7 +141,7 @@ def _is_due(
 
 
 def compute_streak(
-    logs: Logs,
+    logs: Logs | None,
     habit_name: str,
     lookback: int = 365,
     due_weekdays: list[int] | None = None,
