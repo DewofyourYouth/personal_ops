@@ -70,11 +70,71 @@ async def test_voice_transcription_runs_off_event_loop(monkeypatch):
     update.effective_chat.id = 555
     update.message.voice.get_file = AsyncMock(return_value=AsyncMock())
     update.message.reply_text = AsyncMock()
+    router.process_text = AsyncMock()
 
     await router.handle_voice(update, context=MagicMock())
 
     assert calls["on_loop"] is False  # did NOT run on the event loop
     assert calls["thread"] != main_thread  # ran on a worker thread
-    # The transcript still flows through to the confirm prompt + pending-edit state.
-    assert router._awaiting_voice_edit[555] == "hello world"
-    update.message.reply_text.assert_awaited()
+    router.process_text.assert_awaited()
+
+
+def _voice_update(chat_id=555):
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.effective_chat.id = chat_id
+    update.message.voice.get_file = AsyncMock(return_value=AsyncMock())
+    update.message.reply_text = AsyncMock()
+    return update
+
+
+@pytest.mark.asyncio
+async def test_voice_note_is_logged_immediately_without_confirm(monkeypatch):
+    """Log first, correct after: no OK/Edit buttons, no parked transcript; the
+    text goes straight to process_text, the same path an OK tap used."""
+    monkeypatch.setattr(
+        text_router,
+        "transcribe_with_language_detection",
+        lambda path: {"text": "tomorrow bring the cups", "detected_language": "en"},
+    )
+    router = _make_router()
+    router.grocery = None
+    router.process_text = AsyncMock()
+    update = _voice_update()
+
+    await router.handle_voice(update, context=MagicMock())
+
+    echo = update.message.reply_text.await_args
+    assert echo.args[0] == '🎙 "tomorrow bring the cups"'
+    assert "reply_markup" not in echo.kwargs
+    assert 555 not in router._awaiting_voice_edit
+    args, kwargs = router.process_text.await_args
+    assert args[0] == "tomorrow bring the cups"
+    assert kwargs["chat_id"] == 555
+
+
+@pytest.mark.asyncio
+async def test_voice_affect_features_ride_along_and_grocery_wins(monkeypatch):
+    monkeypatch.setattr(
+        text_router,
+        "transcribe_with_language_detection",
+        lambda path: {"text": "grocery milk", "detected_language": "en"},
+    )
+    router = _make_router()
+    router._pending_affect[555] = {"pitch_var": 1.0}
+    router.grocery = MagicMock()
+    router.grocery.handle_voice_text = AsyncMock(return_value=True)
+    router.process_text = AsyncMock()
+    import affect
+
+    monkeypatch.setattr(affect, "extract_affect", lambda path, n: {"pitch_var": 2.0})
+
+    await router.handle_voice(_voice_update(), context=MagicMock())
+    router.grocery.handle_voice_text.assert_awaited()
+    router.process_text.assert_not_awaited()
+
+    router.grocery.handle_voice_text = AsyncMock(return_value=False)
+    await router.handle_voice(_voice_update(), context=MagicMock())
+    assert router.process_text.await_args.kwargs["extra"] == {
+        "affect_features": {"pitch_var": 2.0}
+    }
