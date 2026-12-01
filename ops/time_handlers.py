@@ -25,7 +25,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 import voice
 from location import current_tz
-from logs import Logs, _parse_time_entry
+from logs import Logs, _parse_time_entry, _today
 from tg_common import mono_table, send_long
 
 
@@ -181,8 +181,12 @@ class TimeHandlers:
 
     def summary(self, days: int) -> str:
         """How much time was logged over the window — for the digest / eval."""
-        start = date.today() - timedelta(days=max(days, 1) - 1)
-        rows = self.logs.db.entries_for_range(start, date.today())
+        # The app's business day (active timezone), not the host clock: entries are
+        # stamped in that timezone, so date.today() drops "today" whenever the two
+        # straddle midnight (CI in UTC, or travel mode in another timezone).
+        today = _today()
+        start = today - timedelta(days=max(days, 1) - 1)
+        rows = self.logs.db.entries_for_range(start, today)
         entries = [
             m
             for r in rows
@@ -352,7 +356,7 @@ class TimeHandlers:
             )
             return
 
-        end = date.today()
+        end = _today()
         start = end - timedelta(days=REPORT_PERIOD_DAYS[period] - 1)
         entries = [
             dict(row)
