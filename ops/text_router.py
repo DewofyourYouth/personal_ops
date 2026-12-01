@@ -949,16 +949,30 @@ class TextRouter:
         finally:
             os.unlink(tmp_path)
 
-        self._awaiting_voice_edit[chat_id] = text
-        keyboard = inline_keyboard_markup(
-            [
-                [
-                    InlineKeyboardButton("✅ OK", callback_data="voice_ok"),
-                    InlineKeyboardButton("✏️ Edit", callback_data="voice_edit"),
-                ]
-            ]
+        # Log immediately, correct afterwards: no OK/Edit tap. The transcript is
+        # echoed so a mis-hearing is visible, then routed exactly as an OK tap was.
+        await update.message.reply_text(f'🎙 "{text}"')
+
+        def reply(msg, **kw):
+            return context.bot.send_message(chat_id=chat_id, text=msg, **kw)
+
+        await self._route_voice_text(chat_id, text, reply)
+
+    async def _route_voice_text(self, chat_id: int, text: str, reply) -> None:
+        """Send a transcript down the normal intake path: grocery notes to the
+        grocery list, everything else through process_text (classify + log, with
+        the voice note's affect features attached)."""
+        affect = self._pending_affect.pop(chat_id, None)
+        # "grocery …" voice notes go to the grocery list; anything else (or a
+        # note that only looked like groceries) falls through to a normal log.
+        if self.grocery and await self.grocery.handle_voice_text(text, reply):
+            return
+        await self.process_text(
+            text,
+            reply,
+            chat_id=chat_id,
+            extra={"affect_features": affect} if affect else None,
         )
-        await update.message.reply_text(f'🎙 "{text}"', reply_markup=keyboard)
 
     async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Ingest an uploaded HTML/text document: extract tasks + insights, add the
@@ -1084,6 +1098,10 @@ class TextRouter:
     async def handle_voice_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ):
+        """Legacy: voice notes are now logged without a confirm step. Kept so
+        OK/Edit buttons still in the chat from before that change keep working
+        (and, via try_handle_voice_edit, an edited transcript still gets logged).
+        Safe to remove once no such buttons matter."""
         # Registered as a CallbackQueryHandler — update.callback_query is
         # always present for a callback-query update.
         assert update.callback_query is not None
@@ -1103,17 +1121,7 @@ class TextRouter:
             def reply(msg, **kw):
                 return context.bot.send_message(chat_id=chat_id, text=msg, **kw)
 
-            affect = self._pending_affect.pop(chat_id, None)
-            # "grocery …" voice notes go to the grocery list; anything else (or a
-            # note that only looked like groceries) falls through to a normal log.
-            if self.grocery and await self.grocery.handle_voice_text(text, reply):
-                return
-            await self.process_text(
-                text,
-                reply,
-                chat_id=chat_id,
-                extra={"affect_features": affect} if affect else None,
-            )
+            await self._route_voice_text(chat_id, text, reply)
 
         elif query.data == "voice_edit":
             current = self._awaiting_voice_edit.get(chat_id, "")
