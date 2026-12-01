@@ -6,33 +6,52 @@ connector) can ask about the stored data. This file only does wiring and writes
 the tool docstrings. Those docstrings are what the model reads, so they are the
 contract: units, ordering, inclusions and exclusions are stated there on purpose.
 
-Run locally over stdio (from the repo root):
-    python -m mcp_server.server
+Run locally over stdio:
+    python mcp_server/server.py
+
+Run remotely (Streamable HTTP + OAuth, behind Caddy for TLS):
+    python mcp_server/server.py --http
 
 Environment:
-    OPS_DATA_DIR      directory holding ops.db and the JSONL/agenda files
-                      (default: <repo>/ops/log)
-    HABITIFY_API_KEY  optional; enables live Habitify reads in get_state
+    OPS_DATA_DIR               directory holding ops.db and the JSONL/agenda files
+                               (default: <repo>/ops/log)
+    HABITIFY_API_KEY           optional; enables live Habitify reads in get_state
+  --http only:
+    MCP_PUBLIC_URL             public origin, e.g. https://ops.example.com (no path)
+    MCP_CONSENT_PASSWORD_HASH  from `python mcp_server/auth.py hash-password`
+    MCP_AUTH_DB                default: $OPS_DATA_DIR/mcp_auth.db
+    MCP_PORT                   default: 8765
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
-OPS_DIR = Path(__file__).resolve().parents[1] / "ops"
-if str(OPS_DIR) not in sys.path:
-    sys.path.insert(0, str(OPS_DIR))
+ROOT = Path(__file__).resolve().parents[1]
+OPS_DIR = ROOT / "ops"
+for _p in (OPS_DIR, ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from dotenv import load_dotenv  # noqa: E402
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions  # noqa: E402
+from mcp.server.auth.settings import RevocationOptions  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
+from starlette.applications import Starlette  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from starlette.responses import JSONResponse  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
 import location  # noqa: E402
 from db import Database  # noqa: E402
+from mcp_server.auth import SCOPE, AuthStore, OpsAuthProvider  # noqa: E402
 from ops_queries import OpsQueries, QueryError  # noqa: E402
 
 INSTRUCTIONS = """\
@@ -61,8 +80,42 @@ def _call(fn, *args, **kwargs) -> dict[str, Any]:
         raise ToolError(str(exc)) from exc
 
 
-def build_server(queries: OpsQueries) -> MCPServer:
-    server = MCPServer(name="personal-ops", instructions=INSTRUCTIONS)
+def build_server(
+    queries: OpsQueries, auth_provider: OpsAuthProvider | None = None
+) -> MCPServer:
+    """The MCP server. With `auth_provider`, it is also an OAuth authorization
+    server: /mcp requires a bearer token and the OAuth endpoints plus the consent
+    page are mounted next to it. Without it (stdio), there is no auth."""
+    auth = None
+    if auth_provider is not None:
+        issuer = auth_provider.issuer_url
+        auth = AuthSettings(
+            issuer_url=issuer,
+            # Must equal the URL the user types into Claude, path included.
+            resource_server_url=f"{issuer}/mcp",
+            required_scopes=[SCOPE],
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
+            ),
+            revocation_options=RevocationOptions(enabled=True),
+            # Only this server issues tokens, and only for itself, so there is
+            # no other audience a token could be meant for.
+            validate_token_resource=False,
+        )
+    server = MCPServer(
+        name="personal-ops",
+        instructions=INSTRUCTIONS,
+        auth=auth,
+        auth_server_provider=auth_provider,
+    )
+    if auth_provider is not None:
+        server.custom_route("/consent", methods=["GET", "POST"])(
+            auth_provider.consent_page
+        )
+
+    @server.custom_route("/health", methods=["GET"])
+    async def health(_: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"})
 
     @server.tool(annotations=_READ_ONLY)
     def get_state(date: str = "today") -> dict[str, Any]:
@@ -202,9 +255,36 @@ def _habitify_reader():
     return HabitifyHabitSync(HabitifyClient(key, timeout=3.0))
 
 
+def build_http_app(
+    queries: OpsQueries,
+    public_url: str,
+    password_hash: str,
+    auth_db: str | Path,
+    clock: Callable[[], float] = time.time,
+) -> Starlette:
+    """The remote app: /mcp (bearer-protected), OAuth endpoints, /consent, /health.
+
+    Stateless JSON mode: every request stands alone, so a container restart
+    never strands a client mid-session. These tools need no server push."""
+    public_url = public_url.rstrip("/")
+    if not public_url.startswith("https://") and "localhost" not in public_url:
+        raise SystemExit("MCP_PUBLIC_URL must be https:// (TLS terminates at Caddy)")
+    provider = OpsAuthProvider(AuthStore(auth_db), public_url, password_hash, clock)
+    host = public_url.split("://", 1)[1]
+    return build_server(queries, provider).streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[host],
+            allowed_origins=[public_url, "https://claude.ai"],
+        ),
+    )
+
+
 def main() -> None:
     # Same .env the bot reads (HABITIFY_API_KEY etc.); real env vars win.
-    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+    load_dotenv(ROOT / ".env")
     data_dir = Path(os.getenv("OPS_DATA_DIR", OPS_DIR / "log"))
     db_path = data_dir / "ops.db"
     if not db_path.exists():
@@ -213,7 +293,27 @@ def main() -> None:
     queries = OpsQueries(
         Database(str(db_path), read_only=True), data_dir, habitify=_habitify_reader()
     )
-    build_server(queries).run("stdio")
+    if "--http" not in sys.argv[1:]:
+        build_server(queries).run("stdio")
+        return
+
+    import uvicorn
+
+    app = build_http_app(
+        queries,
+        public_url=os.environ.get("MCP_PUBLIC_URL", ""),
+        password_hash=os.environ.get("MCP_CONSENT_PASSWORD_HASH", ""),
+        auth_db=os.getenv("MCP_AUTH_DB", str(data_dir / "mcp_auth.db")),
+    )
+    # Bound to all interfaces *inside* the container; compose publishes no port,
+    # so only Caddy on the internal Docker network can reach it.
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=int(os.getenv("MCP_PORT", "8765")),
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
 
 
 if __name__ == "__main__":
