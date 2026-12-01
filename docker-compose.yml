@@ -45,3 +45,49 @@ services:
     dns:
       - 8.8.8.8
       - 1.1.1.1
+
+  # Remote MCP server (Streamable HTTP + OAuth) for the Claude.ai connector.
+  # Opt-in like `api`: add `mcp` to COMPOSE_PROFILES in .env. See docs/mcp.md.
+  mcp:
+    build: .
+    profiles: ["mcp"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OPS_DATA_DIR: /app/ops/log
+      MCP_PUBLIC_URL: https://${MCP_HOSTNAME:?set MCP_HOSTNAME in .env}
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Jerusalem
+    volumes:
+      # Deliberately NOT :ro. The server opens ops.db read-only at the SQLite
+      # connection, but a WAL reader still writes ops.db-shm, and mcp_auth.db
+      # (OAuth clients/tokens) lives here too.
+      - ./ops/log:/app/ops/log
+    working_dir: /app
+    command: ["python", "mcp_server/server.py", "--http"]
+    # No published port: only Caddy, on the internal network, can reach it.
+    expose: ["8765"]
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+
+  # TLS termination with automatic Let's Encrypt certificates.
+  caddy:
+    image: caddy:2
+    profiles: ["mcp"]
+    restart: unless-stopped
+    environment:
+      MCP_HOSTNAME: ${MCP_HOSTNAME:?set MCP_HOSTNAME in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - mcp
+
+volumes:
+  caddy_data:
+  caddy_config:

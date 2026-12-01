@@ -150,3 +150,9 @@ docker compose up -d --build
   build in CI and push to GHCR, then `docker compose pull` on the box — same SSH step otherwise.
 - Hardening (later, optional): restrict the `deploy` user to key-auth only; pin its
   `authorized_keys` entry to a forced command so the Actions key can *only* run the deploy.
+
+## Remote MCP server (Claude connector)
+
+Opt-in via `COMPOSE_PROFILES=mcp` (adds the `mcp` and `caddy` services). Full setup — DNS,
+firewall ports 80/443 (ufw **and** Hetzner Cloud Firewall), `.env` values, verification and
+adding the connector in Claude — is in [docs/mcp.md](docs/mcp.md#deploying-one-time).

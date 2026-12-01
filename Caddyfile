@@ -1,0 +1,10 @@
+# Public HTTPS entry point for the remote MCP server. Caddy obtains and renews
+# the certificate itself (needs the DNS A record + ports 80/443 open).
+{$MCP_HOSTNAME} {
+	encode gzip
+	reverse_proxy mcp:8765
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
