@@ -409,3 +409,22 @@ def test_summary_reports_total_and_entry_count():
     summary = handler.summary(7)
     assert "2h 15m" in summary
     assert "2 entries" in summary
+
+
+def test_summary_uses_app_day_not_host_clock(monkeypatch):
+    """Regression: summary() used date.today() (host clock) while entries are
+    stamped in the app's timezone, so between local midnight and the host's
+    midnight (00:00–02:00 Israel on UTC CI, or travel mode) today's entries
+    vanished. Simulate a host clock that disagrees with the app's day."""
+    import time_handlers
+
+    class _HostDate(date):
+        @classmethod
+        def today(cls):
+            return date(2000, 1, 1)
+
+    monkeypatch.setattr(time_handlers, "date", _HostDate)
+    logs = _make_logs()
+    handler = _make_handler(logs)
+    logs.write("time", _time_log_content("client call", 90, "acme"))
+    assert "1h 30m" in handler.summary(1)
