@@ -65,23 +65,27 @@ cd /opt/personal_ops && docker compose up -d --build
 
 ### Enable Apple Health metric ingestion
 
-The ingestion API is opt-in, so existing deployments do not break before its token and
-HTTPS proxy are ready. Add these two values to the VPS `.env`:
+> **Don't send metrics as Telegram messages from a Shortcut.** A Shortcut that posts
+> `metric: steps 12087` through the Bot API sends it *as the bot*, and a bot never receives its
+> own messages, so nothing is logged and no "📊 Metric logged" reply comes back. Steps logged
+> that way silently stopped landing after 2026-10-14. Use this API instead.
+
+The ingestion API is opt-in. It shares the HTTPS hostname and Caddy proxy of the remote MCP
+server (see [docs/mcp.md](docs/mcp.md#deploying-one-time) for DNS + firewall): Caddy routes
+`https://<MCP_HOSTNAME>/metrics` to the `api` service. Add to the VPS `.env`:
 
 ```dotenv
 INGEST_TOKEN=<a separate random token, e.g. openssl rand -hex 32>
-COMPOSE_PROFILES=ingest
+COMPOSE_PROFILES=mcp,ingest
 ```
 
-Then rebuild with `docker compose up -d --build`. The API listens only on
-`127.0.0.1:8081`; expose it through the box's HTTPS reverse proxy, not as a public plain-HTTP
-port. Point the proxy's `/metrics` route (or a dedicated hostname) to
-`http://127.0.0.1:8081`.
+Then rebuild with `docker compose up -d --build`. The API itself is published only on
+`127.0.0.1:8081`, so the public path is always via Caddy over HTTPS.
 
 Verify from outside the VPS before configuring the phone:
 
 ```bash
-curl -sS https://<your-ingest-host>/metrics \
+curl -sS https://<MCP_HOSTNAME>/metrics \
   -H 'Authorization: Bearer <INGEST_TOKEN>' \
   -H 'Content-Type: application/json' \
   --data '{"key":"weight","value":91.2,"unit":"kg","recorded_at":"2026-08-28T05:42:10+03:00"}'
@@ -97,7 +101,7 @@ Shortcut should:
 
 1. Find Health Samples where type is **Weight**, sort by Start Date newest-first, limit 1.
 2. Extract the sample's numeric value and Start Date; format the date as ISO 8601.
-3. Use **Get Contents of URL** with `POST https://<your-ingest-host>/metrics`.
+3. Use **Get Contents of URL** with `POST https://<MCP_HOSTNAME>/metrics`.
 4. Add header `Authorization: Bearer <INGEST_TOKEN>` and a JSON request body:
 
    ```json
@@ -112,6 +116,16 @@ Shortcut should:
 Use Shortcut variables for `value` and `recorded_at`. Set the automation to **Run
 Immediately**. Re-sending the latest sample is harmless because key + sample timestamp are
 deduplicated.
+
+**Steps** work the same way, but send the day's total: **Find Health Samples** (type **Steps**,
+start date is today) → **Calculate Statistics → Sum** → POST
+`{"key": "steps", "value": <sum>, "unit": "steps", "recorded_at": "<today>T23:59:00+02:00"}`.
+Using a fixed end-of-day `recorded_at` makes reruns the same day deduplicate. If it runs more than
+once with different times, readers take the day's max anyway.
+
+**Backfilling missed days** (e.g. steps since 2026-10-14): Apple Health still has them. Run a
+variant of the Shortcut that repeats over each missing date and sends that day's sum with that
+date's `recorded_at`. Days already stored are skipped as duplicates.
 
 ## 2. Actions → VPS deploy key + GitHub secrets
 

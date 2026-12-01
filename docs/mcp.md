@@ -237,13 +237,15 @@ Claude.ai ──HTTPS──▶ Caddy (TLS, :443) ──HTTP, internal Docker net
    ```dotenv
    MCP_HOSTNAME=ops.dewofyouryouth.com
    MCP_CONSENT_PASSWORD_HASH=scrypt:32768:8:1:…
-   COMPOSE_PROFILES=mcp          # comma-separate if you add more, e.g. mcp,ingest
+   COMPOSE_PROFILES=mcp,ingest   # ingest = Apple Health /metrics on the same host
+   INGEST_TOKEN=…                # openssl rand -hex 32 (only with ingest)
    ```
 5. **Deploy:** push to `main`, or `docker compose up -d --build` on the box. Caddy
    gets the certificate on its first request.
 6. **Check:** `curl https://ops.dewofyouryouth.com/health` → `{"status":"ok"}`, and
    `curl -i https://ops.dewofyouryouth.com/mcp` → `401` with a `www-authenticate`
-   header.
+   header. With `ingest` on, `POST /metrics` goes to the Apple Health ingest API
+   (see `DEPLOY.md` for the Shortcut setup).
 
 ### Adding the connector in Claude
 

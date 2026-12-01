@@ -1,10 +1,19 @@
-# Public HTTPS entry point for the remote MCP server. Caddy obtains and renews
-# the certificate itself (needs the DNS A record + ports 80/443 open).
+# Public HTTPS entry point. Caddy obtains and renews the certificate itself
+# (needs the DNS A record + ports 80/443 open).
+#
+#   /metrics  → Apple Health ingest API (`api` service, profile `ingest`;
+#               its own INGEST_TOKEN bearer auth)
+#   anything else → remote MCP server (`mcp` service, profile `mcp`; OAuth)
 {$MCP_HOSTNAME} {
 	encode gzip
-	reverse_proxy mcp:8765
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		-Server
+	}
+	handle /metrics {
+		reverse_proxy api:8081
+	}
+	handle {
+		reverse_proxy mcp:8765
 	}
 }
