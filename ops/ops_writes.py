@@ -19,8 +19,10 @@ import json
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
+import guardrails as gr
 from agenda import Agenda
 from agenda_queue import AgendaQueue
+from domains import Domain, DomainConfigError, load_domains
 from location import current_tz
 from logs import Logs
 from ops_queries import QueryError
@@ -86,9 +88,12 @@ class OpsWrites:
         agenda: Agenda,
         queue: AgendaQueue,
         today: date | None = None,
+        domains: dict[str, Domain] | None = None,
     ) -> None:
         """`today` pins the date for tests; by default it is today in the active
-        location's timezone."""
+        location's timezone. `domains` pins the domain definitions for tests;
+        by default ops/domains.json is read on each guardrail write."""
+        self._domains = domains
         self.logs = logs
         self.db = logs.db
         self.agenda = agenda
@@ -435,3 +440,112 @@ class OpsWrites:
             {"task_ref": task_id, "status": status, "note": note, "source": SOURCE},
         )
         return {"task_id": task_id, "status": status, "event_id": record["id"]}
+
+    # --- guardrails (Phase 4) ---
+
+    def _domain_defs(self) -> dict[str, Domain]:
+        if self._domains is not None:
+            return self._domains
+        try:
+            return load_domains()
+        except DomainConfigError as exc:
+            raise WriteError(f"ops/domains.json: {exc}") from None
+
+    def _guardrail_state(self) -> dict[str, dict[str, Any]]:
+        return gr.fold_events(
+            self.db.query("SELECT * FROM guardrail_events ORDER BY id")
+        )
+
+    def _rule(self, rule: Any) -> dict[str, Any]:
+        try:
+            return gr.validate_rule(rule, self._domain_defs())
+        except gr.RuleError as exc:
+            raise WriteError(str(exc)) from None
+
+    def _guardrail_event(
+        self,
+        gid: str,
+        op: str,
+        rule: dict[str, Any] | None,
+        statement: str,
+        reason: str,
+    ) -> None:
+        self.logs.append_event(
+            "guardrail_event",
+            {
+                "guardrail_id": gid,
+                "op": op,
+                "rule": json.dumps(rule) if rule is not None else None,
+                "statement": statement,
+                "reason": reason,
+                "source": SOURCE,
+            },
+        )
+
+    def _guardrail_out(self, gid: str) -> dict[str, Any]:
+        g = self._guardrail_state()[gid]
+        return {
+            "id": gid,
+            "statement": g.get("statement", ""),
+            "rule": g["rule"],
+            "checks": gr.describe_rule(g["rule"]),
+            "active": g["active"],
+            "versions": len(g["history"]),
+        }
+
+    def add_guardrail(
+        self, guardrail_id: str, statement: str, rule: Any
+    ) -> dict[str, Any]:
+        try:
+            gid = gr.guardrail_id(guardrail_id)
+        except gr.RuleError as exc:
+            raise WriteError(str(exc)) from None
+        statement = _text(statement, "statement", 500)
+        if gid in self._guardrail_state():
+            raise WriteError(
+                f"Guardrail {gid!r} already exists. Use amend_guardrail to change "
+                "it, or pick another id."
+            )
+        normalized = self._rule(rule)
+        self._guardrail_event(gid, "add", normalized, statement, "added by the user")
+        return {"guardrail": self._guardrail_out(gid)}
+
+    def amend_guardrail(
+        self,
+        guardrail_id: str,
+        reason: str,
+        rule: Any = None,
+        statement: str | None = None,
+        retire: bool = False,
+    ) -> dict[str, Any]:
+        reason = _reason(reason)
+        gid = (guardrail_id or "").strip().lower()
+        current = self._guardrail_state().get(gid)
+        if current is None:
+            raise WriteError(
+                f"No guardrail {guardrail_id!r}. Get ids from list_guardrails."
+            )
+        if retire:
+            if rule is not None or statement is not None:
+                raise WriteError("Pass either retire=true or a new rule/statement.")
+            if not current["active"]:
+                raise WriteError(f"Guardrail {gid!r} is already retired.")
+            self._guardrail_event(gid, "retire", None, "", reason)
+            return {"guardrail": self._guardrail_out(gid)}
+        if rule is None and statement is None and current["active"]:
+            raise WriteError(
+                "Nothing to amend: pass a new rule and/or statement, or retire=true."
+            )
+        normalized = self._rule(rule) if rule is not None else None
+        new_statement = _text(statement, "statement", 500) if statement else ""
+        if (
+            current["active"]
+            and (normalized is None or normalized == current["rule"])
+            and (not new_statement or new_statement == current.get("statement"))
+        ):
+            raise WriteError(f"Guardrail {gid!r} already has that rule and statement.")
+        # Amending a retired guardrail reinstates it (with its old rule if none given).
+        self._guardrail_event(
+            gid, "amend", normalized or current["rule"], new_statement, reason
+        )
+        return {"guardrail": self._guardrail_out(gid)}

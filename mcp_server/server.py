@@ -69,7 +69,8 @@ WRITE_INSTRUCTIONS = """
 Write tools only ever add records; nothing is edited or deleted in place.
 A correction or retraction is recorded alongside the original, with a reason, and
 every write is marked as coming from Claude. Write only what the user asked for or
-clearly confirmed: don't log your own inferences as entries. Pass an
+clearly confirmed: don't log your own inferences as entries, and never add or
+change a guardrail the user didn't state. Pass an
 idempotency_key when you might retry, so a retry can't create a duplicate.
 """
 
@@ -209,26 +210,117 @@ def build_server(
         domain: str,
         metric: str,
         days: int = 30,
-        aggregation: Literal["latest", "max", "min", "mean"] | None = None,
+        aggregation: Literal["latest", "max", "min", "mean", "sum"] | None = None,
+        exclude_dates: list[str] | None = None,
     ) -> dict[str, Any]:
-        """A daily time series: `points` = [{date, value}], oldest first.
+        """A daily time series for one domain metric: `points` = [{date, value}],
+        oldest first.
 
-        Available (domain/metric → unit, default way to combine readings within a day):
-          health/weight → kg, latest      health/steps → steps, max
-          health/sleep  → hours, latest   state/mood   → logged scale, mean
-          state/energy  → logged scale, mean
+        The domain/metric pairs are the user's own, from list_domains (e.g.
+        health/weight, health/steps, state/mood). Each metric's `source` says
+        where its numbers come from.
 
         Args:
-            domain, metric: one pair from the list above.
+            domain, metric: a pair from list_domains.
             days: window length (1–1825), ending today and including it.
-            aggregation: overrides how several readings on one day are combined.
+            aggregation: for metric readings only, overrides how several
+                readings on one day are combined.
+            exclude_dates: days to leave out, each 'YYYY-MM-DD' or an inclusive
+                range 'YYYY-MM-DD..YYYY-MM-DD' (e.g. a sick week).
 
-        Days with no reading are omitted, not filled with zero or interpolated.
-        assumptions lists the exact window, the aggregation used and how many
-        readings were used or skipped.
+        Days with no reading are omitted for metric readings; tag counts and
+        habits count a day without an entry as 0. assumptions says which applies,
+        the exact window, and what was excluded.
         """
         return _call(
-            queries.get_trend, domain, metric, days=days, aggregation=aggregation
+            queries.get_trend,
+            domain,
+            metric,
+            days=days,
+            aggregation=aggregation,
+            exclude_dates=exclude_dates,
+        )
+
+    @server.tool(annotations=_READ_ONLY)
+    def list_domains() -> dict[str, Any]:
+        """The user's domains (areas of life they track) and each domain's 1–3
+        metrics: name, unit, description and the exact data source.
+
+        The user defines these in ops/domains.json. You can't add or change one;
+        if the user wants a new domain or metric, tell them to add it there.
+        """
+        return _call(queries.list_domains)
+
+    @server.tool(annotations=_READ_ONLY)
+    def lay_of_the_land(
+        days: int = 28, exclude_dates: list[str] | None = None
+    ) -> dict[str, Any]:
+        """One overview across every domain: per metric, the latest value, the
+        trend direction over the window and when it was last touched; per
+        domain, when anything in it was last touched.
+
+        Args:
+            days: window for latest value and trend (4–365, ending today).
+            exclude_dates: days to leave out, 'YYYY-MM-DD' or
+                'YYYY-MM-DD..YYYY-MM-DD'.
+
+        Trend = second-half mean vs first-half mean of the window ('up', 'down',
+        'flat', or 'insufficient_data'). Where the user set which way is better,
+        an `assessment` says improving or worsening. The method is spelled out
+        in assumptions: quote it rather than overstating a trend.
+        """
+        return _call(queries.lay_of_the_land, days=days, exclude_dates=exclude_dates)
+
+    @server.tool(annotations=_READ_ONLY)
+    def list_guardrails(include_retired: bool = False) -> dict[str, Any]:
+        """The user's guardrails: rules they set for themselves. Each has the
+        user's own words (`statement`), the structured `rule` code checks, a
+        plain reading of that rule (`checks`) and every version with its reason.
+        """
+        return _call(queries.list_guardrails, include_retired=include_retired)
+
+    @server.tool(annotations=_READ_ONLY)
+    def check_guardrails(
+        when: str = "current", exclude_dates: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Kept or broken, per active guardrail. Each rule is checked over its
+        own period (day, Sunday–Saturday week, or month).
+
+        Args:
+            when: 'current' (the period containing today), 'previous' (the one
+                before it), or a date (YYYY-MM-DD / 'yesterday') whose period to check.
+            exclude_dates: days to leave out, 'YYYY-MM-DD' or
+                'YYYY-MM-DD..YYYY-MM-DD'. A period with every day excluded is
+                reported as 'excluded'.
+
+        Status: kept / broken (decided; a running period can already be decided,
+        e.g. '>= 3 days' reached on Tuesday), pending (still running),
+        no_data, excluded, or invalid (the rule's metric was removed from
+        domains.json). Report these as they are: don't soften a broken one.
+        """
+        return _call(queries.check_guardrails, when=when, exclude_dates=exclude_dates)
+
+    @server.tool(annotations=_READ_ONLY)
+    def guardrail_history(
+        guardrail_id: str, periods: int = 8, exclude_dates: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Adherence over time for one guardrail: the last N finished periods,
+        oldest first, each kept/broken/no_data/excluded, plus the adherence rate
+        and every amendment with its reason.
+
+        Each period is judged by the rule version in force at its end, so a
+        deliberate amendment shows as a change of rule, not as drift.
+
+        Args:
+            guardrail_id: from list_guardrails.
+            periods: how many finished periods (1–52).
+            exclude_dates: days to leave out, as in check_guardrails.
+        """
+        return _call(
+            queries.guardrail_history,
+            guardrail_id,
+            periods=periods,
+            exclude_dates=exclude_dates,
         )
 
     @server.tool(annotations=_READ_ONLY)
@@ -421,6 +513,65 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
         Doesn't change the agenda. Use set_task_status for that.
         """
         return _call(writes.record_override, item, action, reason, day=date)
+
+    @server.tool(annotations=_WRITE)
+    def add_guardrail(
+        guardrail_id: str, statement: str, rule: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Record a guardrail the user has stated. ONLY when the user explicitly
+        asks to add this rule; never propose, infer or add one on your own. The
+        rules are theirs.
+
+        Args:
+            guardrail_id: a short slug, e.g. 'job_search_mornings'.
+            statement: the user's own words for the rule, as they said it.
+            rule: what code checks, {metric, period, measure, op, threshold}:
+                metric: a 'domain/metric' from list_domains
+                period: 'day' | 'week' (Sunday–Saturday) | 'month'
+                measure: 'days' (days meeting day_condition) | 'sum' | 'mean' |
+                    'max' | 'min' | 'latest'
+                op: '>=' | '>' | '<=' | '<' | '=='
+                threshold: a number
+                day_condition: for measure 'days' only, {op, value}; default
+                    {">", 0} (any entry / habit done / nonzero reading)
+            e.g. "job-search mornings at least 3 a week" with a work/job_search
+            metric → {"metric": "work/job_search", "period": "week",
+            "measure": "days", "op": ">=", "threshold": 3}.
+
+        If the rule needs a metric that isn't defined, don't approximate it with
+        another: tell the user to add it to ops/domains.json first. Read back
+        the returned `checks` line so the user can confirm it matches.
+        """
+        return _call(writes.add_guardrail, guardrail_id, statement, rule)
+
+    @server.tool(annotations=_WRITE)
+    def amend_guardrail(
+        guardrail_id: str,
+        reason: str,
+        rule: dict[str, Any] | None = None,
+        statement: str | None = None,
+        retire: bool = False,
+    ) -> dict[str, Any]:
+        """Change or retire a guardrail, ONLY at the user's explicit request.
+        Every change is kept with its reason, so a deliberate revision is told
+        apart from quiet drift; the old versions stay in the history.
+
+        Args:
+            guardrail_id: from list_guardrails.
+            reason: why the user is changing it, in their words.
+            rule: the full new rule (same shape as add_guardrail), if it changes.
+            statement: the user's new wording, if it changes.
+            retire: true to stop checking it (history is kept). Amending a
+                retired guardrail brings it back.
+        """
+        return _call(
+            writes.amend_guardrail,
+            guardrail_id,
+            reason,
+            rule=rule,
+            statement=statement,
+            retire=retire,
+        )
 
 
 def _habitify_reader():
