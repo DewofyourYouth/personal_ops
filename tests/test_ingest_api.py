@@ -158,3 +158,21 @@ def test_real_metric_store_deduplicates_same_health_sample(tmp_path):
     rows = logs.db.query("SELECT * FROM metrics WHERE key = 'weight'")
     assert len(rows) == 1
     assert rows[0]["date"] == "2026-08-28"
+
+
+def test_shortcut_float_noise_is_rounded_to_two_decimals():
+    """Regression: the iPhone Shortcut sent 90.6 kg as 90.5999984741211."""
+    client, logs = _client()
+    with client:
+        response = client.post(
+            "/metrics",
+            json={
+                "key": "weight",
+                "value": 90.5999984741211,
+                "unit": "kg",
+                "recorded_at": "2026-11-30T10:55:23+02:00",
+            },
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert response.status_code == 200
+    assert logs.write_metric.call_args.args[1] == 90.6

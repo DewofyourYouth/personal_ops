@@ -33,7 +33,10 @@ class MetricInput(BaseModel):
     def finite_value(cls, value: float) -> float:
         if not math.isfinite(value):
             raise ValueError("value must be finite")
-        return value
+        # iOS Shortcuts sends Health values as single-precision floats, so a
+        # 90.6 kg weigh-in arrives as 90.5999984741211. Two decimals is more
+        # precision than any scale or step count has.
+        return round(value, 2)
 
     @field_validator("recorded_at")
     @classmethod
