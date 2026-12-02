@@ -402,7 +402,13 @@ class OpsQueries:
             metrics = []
             for m in d.metrics:
                 s = daily_series(self.db, m, start, end, excluded)
-                trend = _trend(s.values, start, end, m.flat_within)
+                # Trend over complete days only: today's steps, counts and habits
+                # are still accumulating and would read as a drop.
+                yesterday = end - timedelta(days=1)
+                complete = {
+                    k: v for k, v in s.values.items() if k <= yesterday.isoformat()
+                }
+                trend = _trend(complete, start, yesterday, m.flat_within)
                 if m.better and trend["direction"] in ("up", "down"):
                     trend["assessment"] = (
                         "improving" if trend["direction"] == m.better else "worsening"
@@ -442,7 +448,8 @@ class OpsQueries:
                 "window_end": end.isoformat(),
                 "excluded_dates": excluded_list,
                 "trend_method": (
-                    "mean of the window's second half minus its first half, over "
+                    "over complete days only (the window minus today, which is "
+                    "still accumulating): mean of the second half minus the first half, over "
                     "days with data; 'flat' when the change is within "
                     f"{FLAT_THRESHOLD:.0%} of the first-half mean, or within the "
                     "metric's own flat_within (in its unit) when set; "

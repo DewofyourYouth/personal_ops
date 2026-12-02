@@ -486,7 +486,9 @@ week" is the same call again with `exclude_dates`, not the model adjusting
 numbers.
 
 The trend in `lay_of_the_land` is deliberately simple: the mean of the
-window's second half minus its first half, over days with data. It's `flat`
+window's second half minus its first half, over days with data. It leaves out
+today, whose steps, counts and habits are still accumulating and would read as
+a drop (the latest value still includes today). It's `flat`
 within 2% of the first-half mean (or the metric's `flat_within`), and
 `insufficient_data` without data in both halves.
 

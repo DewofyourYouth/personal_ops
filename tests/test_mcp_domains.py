@@ -193,12 +193,18 @@ def test_lay_of_the_land_trend_assessment_and_last_touched(logs):
     t = today()
     for i in range(8):  # weight falling over 8 days
         logs.write_metric("weight", 95.0 - i, when=on(t - timedelta(days=7 - i)))
+        steps = 2000 if i == 7 else 9000  # today: only partway through
+        logs.write_metric("steps", steps, when=on(t - timedelta(days=7 - i)))
     logs.write("habit", "pray shacharit", when=on(t - timedelta(days=100)))
 
     land = {d["domain"]: d for d in queries(logs).lay_of_the_land(days=8)["domains"]}
 
     weight = land["health"]["metrics"][0]
     assert weight["trend"]["direction"] == "down"
+    steps = land["health"]["metrics"][1]
+    # Today's partial step count must not read as a drop.
+    assert steps["trend"]["direction"] == "flat"
+    assert steps["latest"]["value"] == 2000.0
     assert weight["trend"]["assessment"] == "improving"  # better = down
     assert weight["latest"] == {"date": t.isoformat(), "value": 88.0}
     # Nothing in the window, but last touched still found further back.
