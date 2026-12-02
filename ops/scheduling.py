@@ -56,6 +56,16 @@ def start(
             id="morning_plan",
             replace_existing=True,
         )
+    # Independent of agenda generation: tasks given a due date ("tomorrow …")
+    # surface on the day either way (AgendaHandlers.deliver_due).
+    scheduler.add_job(
+        jobs["due_tasks"],
+        "cron",
+        hour=plan_hour,
+        minute=plan_minute,
+        id="due_tasks",
+        replace_existing=True,
+    )
     scheduler.add_job(
         jobs["remind_upcoming"],
         "interval",

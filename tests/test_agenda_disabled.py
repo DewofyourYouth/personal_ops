@@ -28,6 +28,7 @@ async def scheduled_job():
 JOBS = dict.fromkeys(
     [
         "morning_plan",
+        "due_tasks",  # registered even with generation off
         "remind_upcoming",
         "check_reminders",
         "check_hypotheses",

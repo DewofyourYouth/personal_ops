@@ -35,6 +35,7 @@ from llm import classify_entry, parse_queue_entry, transcribe_with_language_dete
 from location import current_tz
 from media import send_sticker
 from tags import PREFIXES
+from task_due import TaskDue, describe_due
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
     Application,
@@ -755,6 +756,8 @@ class TextRouter:
         self.planner = services.planner
         self.hypotheses = services.hypotheses
         self.food_registry = services.food_registry
+        # "#task … tomorrow" → queued for tomorrow's agenda (see task_due.py).
+        self.task_due = TaskDue(self.agenda, self.queue)
         self.shabbat = shabbat
         self.allowed_user = allowed_user
         # Set by bot.py once both features exist — process_text commits user-added
@@ -2111,7 +2114,21 @@ class TextRouter:
                 )
                 return
         else:
+            # A confident #task with a date phrase ("tomorrow", "on Sunday") is
+            # scheduled now; an unsure one waits until the picker confirms it as a
+            # task (ReclassifyHandlers), so a mislabel doesn't land on the agenda.
+            due = None
+            if tag == "task" and not self._is_low_confidence(confidence):
+                due = self.task_due.schedule(content)
+                if due:
+                    extra = {**(extra or {}), "due": due.isoformat()}
             entry_id = self.logs.write(tag, content, extra=extra)
+            if due:
+                await reply(
+                    f"Logged #task ✓ — 📅 due {describe_due(due, date.today())}",
+                    reply_markup=self._entry_keyboard(entry_id, tag, confidence, extra),
+                )
+                return
 
         if tag in ("insight", "hypothesis"):
             await send_sticker(self.bot, chat_id, "idea")

@@ -25,11 +25,13 @@ under Telegram's 64-byte callback_data cap; no short-token lookup table needed.
 """
 
 import html
+from datetime import date
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from tags import PICKER_TAGS
+from task_due import describe_due
 from tg_common import inline_keyboard_markup, inline_keyboard_rows, safe_answer
 
 # entries rows that never came from message classification — /fix skips them.
@@ -105,6 +107,9 @@ class ReclassifyHandlers:
         self.logs = logs
         self.allowed_user = allowed_user
         self.confidence_threshold = confidence_threshold
+        # Set by bot.py (TaskDue) — schedules a task's due date once the picker
+        # confirms or corrects an entry to #task. None in tests that don't need it.
+        self.task_due = None
         self._awaiting_edit: dict = {}  # chat_id -> entry_id whose content is being rewritten
 
     def register(self, app: Application) -> None:
@@ -201,23 +206,25 @@ class ReclassifyHandlers:
                 if from_label is None:
                     await query.edit_message_text("⚠️ That entry no longer exists.")
                     return
+                due_note = self._schedule_if_task(entry_id, to_label)
                 if from_label == to_label:
                     # Same tag tapped from an unmarked button (stale keyboard) —
                     # it's a confirmation, not a correction.
                     self.apply_confirm(entry_id, to_label)
-                    await self._show_confirmed(query, to_label)
+                    await self._show_confirmed(query, to_label, due_note)
                     return
                 # Edit the original message in place so the visible chat history
                 # matches the corrected state: old label struck, new one checked.
                 await query.edit_message_text(
                     f"Logged <s>#{html.escape(from_label)}</s> → "
-                    f"<b>#{html.escape(to_label)}</b> ✅",
+                    f"<b>#{html.escape(to_label)}</b> ✅{due_note}",
                     parse_mode="HTML",
                 )
 
             case "keep":
                 self.apply_confirm(entry_id, parts[3])
-                await self._show_confirmed(query, parts[3])
+                due_note = self._schedule_if_task(entry_id, parts[3])
+                await self._show_confirmed(query, parts[3], due_note)
 
             case "edit":
                 entry = self.logs.db.entry_by_id(entry_id)
@@ -255,10 +262,25 @@ class ReclassifyHandlers:
         except Exception:
             pass  # unchanged markup / expired query — the metric is saved either way
 
+    def _schedule_if_task(self, entry_id: int, label: str) -> str:
+        """When an entry is confirmed or corrected to #task, schedule its due
+        date (if the text names one). Returns the note for the edited message,
+        e.g. " — 📅 due tomorrow", or "". Safe to repeat: TaskDue is idempotent."""
+        if label != "task" or self.task_due is None:
+            return ""
+        entry = self.logs.db.entry_by_id(entry_id)
+        if entry is None:
+            return ""
+        due = self.task_due.schedule(entry["content"])
+        if due is None:
+            return ""
+        return f" — 📅 due {describe_due(due, date.today())}"
+
     @staticmethod
-    async def _show_confirmed(query, label: str) -> None:
+    async def _show_confirmed(query, label: str, note: str = "") -> None:
         await query.edit_message_text(
-            f"Logged <b>#{html.escape(label)}</b> ✅ (confirmed)", parse_mode="HTML"
+            f"Logged <b>#{html.escape(label)}</b> ✅ (confirmed){note}",
+            parse_mode="HTML",
         )
 
     # --- Pending-reply interceptor (called by bot.py's handle_message) ---

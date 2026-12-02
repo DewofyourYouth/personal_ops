@@ -11,6 +11,7 @@ Note: `morning_plan` (the scheduled job) stays in bot.py and calls
 
 import asyncio
 import html
+from datetime import date
 
 from agenda import Agenda
 from agenda_queue import AgendaQueue
@@ -281,6 +282,53 @@ class AgendaHandlers:
             self.logs.write("agenda_reject", text)
         if new_items:
             self.agenda.write_to_markdown(new_items)
+
+    # --- Due tasks (independent of agenda generation) ---
+
+    async def deliver_due(self, chat_id: int) -> None:
+        """Morning job: move queued items due today (or overdue) onto today's
+        agenda and send them with Done/Missed buttons. Runs whether or not
+        agenda generation is on — a task said to be due "tomorrow" must surface
+        tomorrow either way. Silent when nothing is due."""
+        due = self.queue.pop_due()
+        if not due:
+            return
+        new_items = self.agenda.accept_items([i["text"] for i in due], source="queued")
+        if new_items:
+            self.agenda.write_to_markdown(new_items)
+        today = date.today().isoformat()
+        # Buttons only for the items listed here, matched to their agenda ids, so
+        # "✅ 2 Done" means the second line of this message.
+        open_by_text = {it["text"].strip().lower(): it for it in self.agenda.get_open()}
+        lines = ["📋 <b>Due today:</b>\n"]
+        rows = []
+        for item in due:
+            agenda_item = open_by_text.pop(item["text"].strip().lower(), None)
+            if agenda_item is None:
+                continue  # already resolved today, or a duplicate
+            n = len(rows) + 1
+            late = ""
+            if item["date"] < today:
+                late = f" <i>(was due {date.fromisoformat(item['date']):%a %-d %b})</i>"
+            lines.append(f"{n}. {html.escape(item['text'])}{late}")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"✅ {n} Done", callback_data=f"ag_done:{agenda_item['id']}"
+                    ),
+                    InlineKeyboardButton(
+                        f"❌ {n} Missed", callback_data=f"ag_missed:{agenda_item['id']}"
+                    ),
+                ]
+            )
+        if not rows:
+            return
+        await self.bot.send_message(
+            chat_id=chat_id,
+            text="\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
 
     # --- Proposal generation ---
 
