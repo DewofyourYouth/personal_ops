@@ -267,10 +267,14 @@ def build_http_app(
     Stateless JSON mode: every request stands alone, so a container restart
     never strands a client mid-session. These tools need no server push."""
     public_url = public_url.rstrip("/")
-    if not public_url.startswith("https://") and "localhost" not in public_url:
-        raise SystemExit("MCP_PUBLIC_URL must be https:// (TLS terminates at Caddy)")
+    scheme, _, host = public_url.partition("://")
+    local = host.split(":")[0] in ("localhost", "127.0.0.1")
+    if not host or "/" in host or (scheme != "https" and not local):
+        raise SystemExit(
+            f"MCP_PUBLIC_URL={public_url!r} must be https://<hostname> "
+            "(set MCP_HOSTNAME in .env; TLS terminates at Caddy)"
+        )
     provider = OpsAuthProvider(AuthStore(auth_db), public_url, password_hash, clock)
-    host = public_url.split("://", 1)[1]
     return build_server(queries, provider).streamable_http_app(
         stateless_http=True,
         json_response=True,
