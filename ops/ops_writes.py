@@ -1,0 +1,443 @@
+"""Append-only write layer behind the MCP write tools (Phase 3).
+
+Every method here adds rows; none updates or deletes one. Corrections and
+retractions are events that readers overlay (Database.effective_entries), a
+plan is superseded by a later plan, and a task's status is its latest event.
+Every write is stamped `source="claude"`, so everything the assistant wrote is
+one query away: `WHERE source = 'claude'`.
+
+Validation is deterministic and lives here, not in the model: a bad call raises
+WriteError naming the field and what is allowed, which the MCP server returns
+to the model as a fixable tool error.
+
+No MCP, Telegram or LLM imports, so it is testable on its own.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, time, timedelta
+from typing import Any
+
+from agenda import Agenda
+from agenda_queue import AgendaQueue
+from location import current_tz
+from logs import Logs
+from ops_queries import QueryError
+from tags import TAGS
+from task_due import TaskDue, describe_due
+
+SOURCE = "claude"
+
+# Habits are owned by Habitify (a local log would drift from it); everything
+# else in the taxonomy can be written.
+WRITABLE_TAGS = tuple(t.name for t in TAGS if t.name != "habit")
+TASK_STATUSES = ("open", "done", "missed", "someday")
+AGENDA_STATUSES = ("open", "done", "missed")
+OVERRIDE_ACTIONS = ("skipped", "deferred", "replaced", "added", "done_differently")
+
+MAX_CONTENT = 4000
+MAX_PLAN_ITEMS = 30
+MAX_PLAN_AHEAD_DAYS = 60
+MAX_BACKDATE_DAYS = 30
+
+
+class WriteError(QueryError):
+    """A write the model can fix by changing its arguments."""
+
+
+def _text(value: str | None, field: str, max_len: int = MAX_CONTENT) -> str:
+    v = (value or "").strip()
+    if not v:
+        raise WriteError(f"{field} is empty.")
+    if len(v) > max_len:
+        raise WriteError(f"{field} is {len(v)} characters; the maximum is {max_len}.")
+    return v
+
+
+def _reason(value: str | None) -> str:
+    v = (value or "").strip()
+    if len(v) < 3:
+        raise WriteError(
+            "reason is required: say in a few words why (e.g. 'user said it was "
+            "a task, not a note')."
+        )
+    return _text(v, "reason", 500)
+
+
+def _tag(value: str) -> str:
+    t = (value or "").strip().lstrip("#").lower()
+    if t == "habit":
+        raise WriteError(
+            "Habits can't be logged here: Habitify owns them. Ask the user to tick "
+            "it in Habitify or send 'habit: <name>' in Telegram."
+        )
+    if t not in WRITABLE_TAGS:
+        raise WriteError(
+            f"Unknown tag {value!r}. Use one of: {', '.join(WRITABLE_TAGS)}."
+        )
+    return t
+
+
+class OpsWrites:
+    def __init__(
+        self,
+        logs: Logs,
+        agenda: Agenda,
+        queue: AgendaQueue,
+        today: date | None = None,
+    ) -> None:
+        """`today` pins the date for tests; by default it is today in the active
+        location's timezone."""
+        self.logs = logs
+        self.db = logs.db
+        self.agenda = agenda
+        self.queue = queue
+        self.task_due = TaskDue(agenda, queue)
+        self._today = today
+
+    def today(self) -> date:
+        return self._today or datetime.now(current_tz()).date()
+
+    def _date(self, value: str | None, field: str) -> date:
+        v = (value or "today").strip().lower()
+        match v:
+            case "today":
+                return self.today()
+            case "yesterday":
+                return self.today() - timedelta(days=1)
+            case "tomorrow":
+                return self.today() + timedelta(days=1)
+        try:
+            return date.fromisoformat(v)
+        except ValueError:
+            raise WriteError(
+                f"{field}={value!r} is not a date. Use YYYY-MM-DD, 'today', "
+                "'yesterday' or 'tomorrow'."
+            ) from None
+
+    @staticmethod
+    def _uid(kind: str, idempotency_key: str | None) -> str | None:
+        if idempotency_key is None:
+            return None
+        key = idempotency_key.strip()
+        if not 1 <= len(key) <= 100:
+            raise WriteError("idempotency_key must be 1–100 characters.")
+        return f"{SOURCE}:{kind}:{key}"
+
+    def _effective_entry(self, entry_id: int) -> dict | None:
+        row = self.db.entry_by_id(entry_id)
+        if row is None:
+            return None
+        eff = self.db.effective_entries([row])
+        return eff[0] if eff else {**dict(row), "retracted": True}
+
+    @staticmethod
+    def _entry_out(e: dict) -> dict[str, Any]:
+        out = {k: e[k] for k in ("id", "ts", "date", "tag", "content") if k in e}
+        out["source"] = e.get("source", "telegram")
+        for flag in ("corrected", "retracted"):
+            if e.get(flag):
+                out[flag] = True
+        return out
+
+    # --- log_entry / add_task ---
+
+    def log_entry(
+        self,
+        tag: str,
+        content: str,
+        day: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        tag = _tag(tag)
+        content = _text(content, "content")
+        d = self._date(day, "date")
+        today = self.today()
+        if d > today:
+            raise WriteError(
+                f"date {d} is in the future. Entries record what happened; for "
+                "something to do later use add_task with a due date."
+            )
+        if (today - d).days > MAX_BACKDATE_DAYS:
+            raise WriteError(f"date {d} is more than {MAX_BACKDATE_DAYS} days ago.")
+
+        uid = self._uid("entry", idempotency_key)
+        if uid and (existing := self.db.entry_by_uid(uid)):
+            return {"entry": self._entry_out(dict(existing)), "duplicate": True}
+
+        extra: dict[str, Any] = {}
+        due = None
+        if tag == "task" and d == today:
+            due = self.task_due.schedule(content, today)
+            if due:
+                extra["due"] = due.isoformat()
+        # A backdated entry is stamped at noon of that day, like the bot's /backdate.
+        when = None if d == today else datetime.combine(d, time(12), current_tz())
+        entry_id = self.logs.write(
+            tag, content, extra=extra or None, when=when, source=SOURCE, uid=uid
+        )
+        assert entry_id is not None  # only metrics return None
+        out: dict[str, Any] = {
+            "entry": self._entry_out(dict(self.db.entry_by_id(entry_id))),
+            "duplicate": False,
+        }
+        if due:
+            out["due"] = due.isoformat()
+            out["scheduled"] = (
+                "on today's agenda"
+                if due == today
+                else f"queued for {describe_due(due, today)}"
+            )
+        return out
+
+    def add_task(
+        self,
+        text: str,
+        due: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        text = _text(text, "text", 500)
+        today = self.today()
+        uid = self._uid("entry", idempotency_key)
+        if uid and (existing := self.db.entry_by_uid(uid)):
+            return {"task_id": f"entry:{existing['id']}", "duplicate": True}
+
+        if due is None:
+            due_date = self.task_due.schedule(text, today)
+        else:
+            due_date = self._date(due, "due")
+            if due_date < today:
+                raise WriteError(f"due {due_date} is in the past.")
+            if due_date == today:
+                new = self.agenda.accept_items([text], source=SOURCE)
+                if new:
+                    self.agenda.write_to_markdown(new)
+            else:
+                self.queue.add(text, due_date)
+        extra = {"due": due_date.isoformat()} if due_date else None
+        entry_id = self.logs.write("task", text, extra=extra, source=SOURCE, uid=uid)
+        out: dict[str, Any] = {
+            "task_id": f"entry:{entry_id}",
+            "text": text,
+            "status": "open",
+            "duplicate": False,
+        }
+        if due_date:
+            out["due"] = due_date.isoformat()
+            out["scheduled"] = (
+                "on today's agenda"
+                if due_date == today
+                else f"queued; it will be sent in Telegram on {describe_due(due_date, today)} morning"
+            )
+        return out
+
+    # --- record_correction ---
+
+    def record_correction(
+        self,
+        entry_id: int,
+        reason: str,
+        tag: str | None = None,
+        content: str | None = None,
+        retract: bool = False,
+    ) -> dict[str, Any]:
+        reason = _reason(reason)
+        current = self._effective_entry(entry_id)
+        if current is None:
+            raise WriteError(f"No entry with id {entry_id}. Get ids from get_entries.")
+        fields: dict[str, str] = {}
+        if retract:
+            if tag is not None or content is not None:
+                raise WriteError(
+                    "Pass either retract=true or a corrected tag/content, not both."
+                )
+            if current.get("retracted"):
+                raise WriteError(f"Entry {entry_id} is already retracted.")
+            op = "retract"
+        else:
+            if tag is not None:
+                fields["tag"] = _tag(tag)
+            if content is not None:
+                fields["content"] = _text(content, "content")
+            if not fields:
+                raise WriteError(
+                    "Nothing to correct: pass tag and/or content, or retract=true."
+                )
+            if not current.get("retracted") and all(
+                current.get(k) == v for k, v in fields.items()
+            ):
+                raise WriteError(f"Entry {entry_id} already has those values.")
+            op = "correct"
+
+        self.logs.append_event(
+            "entry_event",
+            {
+                "ref_entry_id": entry_id,
+                "op": op,
+                "fields": json.dumps(fields, ensure_ascii=False),
+                "reason": reason,
+                "source": SOURCE,
+            },
+        )
+        # A tag change is also classifier training data, like a Reclassify tap.
+        if "tag" in fields and fields["tag"] != current.get("tag"):
+            self.logs.log_label_event(
+                entry_id, "reclassify", current["tag"], fields["tag"], source=SOURCE
+            )
+        after = self._effective_entry(entry_id)
+        assert after is not None
+        return {"op": op, "entry": self._entry_out(after)}
+
+    # --- plans ---
+
+    def commit_plan(
+        self, items: list[str], day: str | None = None, note: str = ""
+    ) -> dict[str, Any]:
+        d = self._date(day, "date")
+        today = self.today()
+        if d < today:
+            raise WriteError(f"date {d} is in the past; plans are for today or later.")
+        if (d - today).days > MAX_PLAN_AHEAD_DAYS:
+            raise WriteError(f"date {d} is more than {MAX_PLAN_AHEAD_DAYS} days ahead.")
+        if not items:
+            raise WriteError("items is empty: a plan needs at least one item.")
+        if len(items) > MAX_PLAN_ITEMS:
+            raise WriteError(f"{len(items)} items; the maximum is {MAX_PLAN_ITEMS}.")
+        clean = [_text(i, f"items[{n}]", 200) for n, i in enumerate(items)]
+        note = (note or "").strip()[:1000]
+
+        record = self.logs.append_event(
+            "plan",
+            {
+                "date": d.isoformat(),
+                "items": json.dumps(clean, ensure_ascii=False),
+                "note": note,
+                "source": SOURCE,
+            },
+        )
+        if d == today:
+            new = self.agenda.accept_items(clean, source=SOURCE)
+            if new:
+                self.agenda.write_to_markdown(new)
+            delivered = "added to today's agenda (visible in Telegram /agenda)"
+        else:
+            for item in clean:
+                self.queue.add(item, d)
+            delivered = (
+                f"queued; Telegram sends them as 'Due today' on the morning of {d}"
+            )
+        superseded = self.db.query(
+            "SELECT id FROM plans WHERE date = ? AND id < ? ORDER BY id",
+            (d.isoformat(), record["id"]),
+        )
+        return {
+            "plan_id": record["id"],
+            "date": d.isoformat(),
+            "items": clean,
+            "agenda": delivered,
+            "supersedes_plan_ids": [r["id"] for r in superseded],
+        }
+
+    def record_override(
+        self,
+        item: str,
+        action: str,
+        reason: str,
+        day: str | None = None,
+    ) -> dict[str, Any]:
+        d = self._date(day, "date")
+        if action not in OVERRIDE_ACTIONS:
+            raise WriteError(
+                f"Unknown action {action!r}. Use one of: {', '.join(OVERRIDE_ACTIONS)}."
+            )
+        reason = _reason(reason)
+        item = _text(item, "item", 200)
+        plans = self.db.query(
+            "SELECT id, items FROM plans WHERE date = ? ORDER BY id DESC LIMIT 1",
+            (d.isoformat(),),
+        )
+        if not plans:
+            raise WriteError(f"No plan committed for {d}. Use commit_plan first.")
+        plan = plans[0]
+        plan_items = json.loads(plan["items"])
+        if action != "added":
+            match = [p for p in plan_items if p.strip().lower() == item.lower()]
+            if not match:
+                raise WriteError(
+                    f"{item!r} is not in the plan for {d}. Plan items: "
+                    + "; ".join(plan_items)
+                    + ". Use action='added' for something that wasn't planned."
+                )
+            item = match[0]
+        record = self.logs.append_event(
+            "plan_override",
+            {
+                "plan_id": plan["id"],
+                "item": item,
+                "action": action,
+                "reason": reason,
+                "source": SOURCE,
+            },
+        )
+        return {
+            "override_id": record["id"],
+            "plan_id": plan["id"],
+            "item": item,
+            "action": action,
+        }
+
+    # --- set_task_status ---
+
+    def set_task_status(
+        self, task_id: str, status: str, note: str = ""
+    ) -> dict[str, Any]:
+        if status not in TASK_STATUSES:
+            raise WriteError(
+                f"Unknown status {status!r}. Use one of: {', '.join(TASK_STATUSES)}."
+            )
+        note = (note or "").strip()[:500]
+        kind, _, rest = (task_id or "").partition(":")
+        match kind:
+            case "entry":
+                if not rest.isdigit():
+                    raise WriteError(
+                        f"Bad task_id {task_id!r}; expected entry:<number>."
+                    )
+                entry = self._effective_entry(int(rest))
+                if entry is None or entry.get("retracted") or entry["tag"] != "task":
+                    raise WriteError(
+                        f"{task_id} is not an open #task entry. Get ids from list_tasks."
+                    )
+            case "agenda":
+                d_str, _, idx = rest.partition(":")
+                if d_str != date.today().isoformat():
+                    raise WriteError(
+                        "Only today's agenda items can be changed (they live in "
+                        "today's agenda file)."
+                    )
+                if status not in AGENDA_STATUSES:
+                    raise WriteError(
+                        f"Agenda items take {', '.join(AGENDA_STATUSES)}, not {status!r}."
+                    )
+                if not idx.isdigit() or int(idx) not in {
+                    i["id"] for i in self.agenda.get_status()
+                }:
+                    raise WriteError(
+                        f"No agenda item {task_id}. Get ids from list_tasks."
+                    )
+                self.agenda.mark_status(int(idx), status)
+            case "backlog":
+                raise WriteError(
+                    "Backlog items can't be changed from here yet; use /backlog in Telegram."
+                )
+            case _:
+                raise WriteError(
+                    f"Bad task_id {task_id!r}; use an id from list_tasks "
+                    "(entry:N or agenda:YYYY-MM-DD:N)."
+                )
+        record = self.logs.append_event(
+            "task_event",
+            {"task_ref": task_id, "status": status, "note": note, "source": SOURCE},
+        )
+        return {"task_id": task_id, "status": status, "event_id": record["id"]}
