@@ -533,6 +533,22 @@ async def _send_pre(send, text: str) -> None:
         await send(f"<pre>{html.escape(text[i : i + limit])}</pre>", parse_mode="HTML")
 
 
+async def cmd_latency(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/latency [days] — where the time goes per message stage (default 7 days)."""
+    assert update.effective_user is not None
+    if update.effective_user.id != ALLOWED_USER:
+        return
+    assert update.message is not None
+    args = (update.message.text or "").split()
+    days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 7
+    days = max(1, min(days, 90))
+    import latency
+
+    await update.message.reply_text(
+        latency.format_summary(latency.summary(logs.db, days), days)
+    )
+
+
 async def cmd_sleep(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/sleep <hours> — log last night's sleep (e.g. /sleep 7 or /sleep 6.5)."""
     # Registered as a CommandHandler — a command always arrives as a message,
@@ -1358,6 +1374,7 @@ def main():
     app.add_handler(CommandHandler({"metrics", "m"}, cmd_metrics))
     app.add_handler(CommandHandler("sleep", cmd_sleep))
     app.add_handler(CommandHandler("mine", cmd_mine))
+    app.add_handler(CommandHandler("latency", cmd_latency))
     app.add_handler(CommandHandler({"weight", "w"}, cmd_weight))
     app.add_handler(CommandHandler("voice", cmd_voice))
     app.add_handler(

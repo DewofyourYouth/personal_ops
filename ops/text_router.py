@@ -26,6 +26,7 @@ from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any
 
+import latency
 import location
 import voice
 from food_registry import parse_composition
@@ -925,13 +926,25 @@ class TextRouter:
         assert update.effective_chat is not None
         assert update.message is not None and update.message.voice is not None
 
-        tg_file = await update.message.voice.get_file()
+        trace = latency.start("voice")
+        latency.note(audio_seconds=update.message.voice.duration)
+        try:
+            await self._handle_voice(update, context)
+        finally:
+            latency.finish(self.logs.db, trace)
+
+    async def _handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        assert update.effective_chat is not None
+        assert update.message is not None and update.message.voice is not None
+        with latency.stage("download.get_file"):
+            tg_file = await update.message.voice.get_file()
         with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
             tmp_path = tmp.name
 
         chat_id = update.effective_chat.id
         try:
-            await tg_file.download_to_drive(tmp_path)
+            with latency.stage("download"):
+                await tg_file.download_to_drive(tmp_path)
             # Synchronous Whisper round-trip (may be two passes for Arabic/Hebrew).
             # Off-load to a thread so the event loop stays free during the network call.
             result = await asyncio.to_thread(
@@ -943,9 +956,10 @@ class TextRouter:
             try:
                 from affect import extract_affect
 
-                self._pending_affect[chat_id] = await asyncio.to_thread(
-                    extract_affect, tmp_path, len(text.split())
-                )
+                with latency.stage("affect"):
+                    self._pending_affect[chat_id] = await asyncio.to_thread(
+                        extract_affect, tmp_path, len(text.split())
+                    )
             except Exception:
                 logging.getLogger(__name__).exception("Affect extraction failed")
                 self._pending_affect.pop(chat_id, None)
@@ -954,7 +968,8 @@ class TextRouter:
 
         # Log immediately, correct afterwards: no OK/Edit tap. The transcript is
         # echoed so a mis-hearing is visible, then routed exactly as an OK tap was.
-        await update.message.reply_text(f'🎙 "{text}"')
+        with latency.stage("echo"):
+            await update.message.reply_text(f'🎙 "{text}"')
 
         def reply(msg, **kw):
             return context.bot.send_message(chat_id=chat_id, text=msg, **kw)
@@ -1607,6 +1622,20 @@ class TextRouter:
     async def process_text(
         self, text: str, reply, chat_id: int = 0, extra: dict | None = None
     ) -> None:
+        """Handle one message's text. Timed as a "text" trace unless it is part
+        of a voice note's trace already (see latency.py)."""
+        if latency.current() is not None:
+            await self._process_text(text, reply, chat_id, extra)
+            return
+        trace = latency.start("text")
+        try:
+            await self._process_text(text, reply, chat_id, extra)
+        finally:
+            latency.finish(self.logs.db, trace)
+
+    async def _process_text(
+        self, text: str, reply, chat_id: int = 0, extra: dict | None = None
+    ) -> None:
         # `extra` rides on the logged entry's record (DB extra column + JSONL
         # line) — today that's a voice note's affect_features from handle_voice.
         text = _UNICODE_JUNK.sub("", text).strip()
@@ -2009,7 +2038,8 @@ class TextRouter:
 
         # standard log entry — match prefix keyword regardless of trailing punctuation/case
         try:
-            tag, content, confidence = await self._classify_entry_with_llm(text)
+            with latency.stage("classify"):
+                tag, content, confidence = await self._classify_entry_with_llm(text)
         except Exception:
             # LLM unavailable or any other failure — fall back to prefix-only so the
             # message is never lost. The user sees the correct (if less rich) tag.
@@ -2122,7 +2152,8 @@ class TextRouter:
                 due = self.task_due.schedule(content)
                 if due:
                     extra = {**(extra or {}), "due": due.isoformat()}
-            entry_id = self.logs.write(tag, content, extra=extra)
+            with latency.stage("write"):
+                entry_id = self.logs.write(tag, content, extra=extra)
             if due:
                 await reply(
                     f"Logged #task ✓ — 📅 due {describe_due(due, date.today())}",

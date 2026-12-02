@@ -75,6 +75,7 @@ HELP_SECTIONS = {
 /digest — weekly AI review (also Sundays at 20:00)
 /insights — distil recurring insights from your logs
 /metrics — tracked metrics with trend (last 14 days)
+/latency [days] — median / p90 time per stage for voice notes and texts (download, transcription, classification, write).
 /mine — quantitative log-mining: weekday/mood patterns, correlations, habit→mood (<code>/mine advise</code> adds an AI read; <code>/mine affect</code> checks voice-note affect_features against self_mood_rating). Also runs Sundays.
 /weight — Wegovy progress (% lost, rate, chart)
 /foodlog — today's food with macro totals (net of any retractions)
@@ -169,6 +170,7 @@ BOT_COMMANDS = [
     ("insights", "Distil recurring insights from your logs"),
     ("metrics", "Tracked metrics with 14-day trend"),
     ("mine", "Quantitative log-mining report"),
+    ("latency", "Where the time goes: voice/text timings by stage"),
     ("weight", "Weight progress (% lost, rate, chart)"),
     ("foodlog", "Today's food log with macro totals"),
     ("macros", "Macro results for week, month, quarter, or year"),
