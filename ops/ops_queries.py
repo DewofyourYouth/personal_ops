@@ -190,6 +190,20 @@ class OpsQueries:
             )
         )
 
+    def _entries_where(self, where: str, params: tuple, tags: set[str]) -> list[dict]:
+        """Effective entries (corrections applied, retractions dropped) whose
+        corrected tag is in `tags`. Also pulls rows a correction may have
+        retagged INTO `tags`, which a plain `WHERE tag IN …` would miss."""
+        corrected = (
+            " OR id IN (SELECT ref_entry_id FROM entry_events)"
+            if self.db._has_table("entry_events")
+            else ""
+        )
+        rows = self.db.query(
+            f"SELECT * FROM entries WHERE ({where}){corrected} ORDER BY ts", params
+        )
+        return [r for r in self.db.effective_entries(rows) if r["tag"] in tags]
+
     @staticmethod
     def _entry_dict(r) -> dict[str, Any]:
         out = {
@@ -198,8 +212,11 @@ class OpsQueries:
             "date": r["date"],
             "tag": r["tag"],
             "content": r["content"],
+            "source": r.get("source", "telegram"),
         }
-        extra = r["extra"] if "extra" in r.keys() else ""
+        if r.get("corrected"):
+            out["corrected"] = True
+        extra = r.get("extra", "")
         if extra:
             try:
                 out["extra"] = json.loads(extra)
@@ -238,7 +255,7 @@ class OpsQueries:
                     f"Unknown tag {tag!r}. Tags present in the log: "
                     + ", ".join(sorted(known))
                 )
-        rows = self.db.entries_for_range(start, end)
+        rows = self.db.effective_entries(self.db.entries_for_range(start, end))
         hidden = 0
         items = []
         for r in rows:
@@ -262,14 +279,18 @@ class OpsQueries:
                 else [],
                 "hidden_count": hidden,
                 "metrics_included": False,
+                "corrections": (
+                    "applied: retracted entries are omitted, corrected ones show the "
+                    "corrected tag/content and corrected=true"
+                ),
             },
         }
 
     # --- get_directives ---
 
     def get_directives(self) -> dict[str, Any]:
-        rows = self.db.query(
-            "SELECT * FROM entries WHERE tag IN ('directive', 'values') ORDER BY ts"
+        rows = self._entries_where(
+            "tag IN ('directive', 'values')", (), {"directive", "values"}
         )
         return {
             "directives": [
@@ -370,20 +391,26 @@ class OpsQueries:
         start = end - timedelta(days=days - 1)
 
         items: list[dict[str, Any]] = []
-        for r in self.db.query(
-            "SELECT id, date, content FROM entries WHERE tag = 'task' "
-            "AND date >= ? AND date <= ? ORDER BY ts",
-            (start.isoformat(), end.isoformat()),
-        ):
-            items.append(
-                {
-                    "id": f"entry:{r['id']}",
-                    "kind": "task_entry",
-                    "date": r["date"],
-                    "text": r["content"],
-                    "status": "open",
-                }
-            )
+        statuses = self._task_statuses()
+        for r in self._entries_where("tag = 'task'", (), {"task"}):
+            if not start.isoformat() <= r["date"] <= end.isoformat():
+                continue
+            ref = f"entry:{r['id']}"
+            item = {
+                "id": ref,
+                "kind": "task_entry",
+                "date": r["date"],
+                "text": r["content"],
+                "status": statuses.get(ref, "open"),
+            }
+            extra = r.get("extra") or ""
+            if extra:
+                try:
+                    if due := json.loads(extra).get("due"):
+                        item["due"] = due
+                except (ValueError, AttributeError):
+                    pass
+            items.append(item)
         items.extend(self._agenda_items(start, end))
         if scope == "all":
             for b in self._backlog_items():
@@ -404,12 +431,24 @@ class OpsQueries:
                 "excluded": ["weekly goals"]
                 + (["backlog (pass scope='all')"] if scope == "tasks" else []),
                 "caveats": [
-                    "#task entries have no completion tracking yet, so they are "
-                    "always reported as 'open'.",
+                    "A #task entry's status is its latest set_task_status event; "
+                    "with none it is 'open'. Ticking an agenda item in Telegram "
+                    "does not change the matching #task entry.",
                     "A #task entry routed to the agenda can appear twice: once as "
                     "a task_entry and once as an agenda_item.",
                 ],
             },
+        }
+
+    def _task_statuses(self) -> dict[str, str]:
+        """task_ref → latest status from task_events."""
+        if not self.db._has_table("task_events"):
+            return {}
+        return {
+            r["task_ref"]: r["status"]
+            for r in self.db.query(
+                "SELECT task_ref, status FROM task_events ORDER BY id"
+            )
         }
 
     def _agenda_items(self, start: date, end: date) -> list[dict[str, Any]]:
@@ -462,7 +501,7 @@ class OpsQueries:
 
     def get_state(self, day: str = "today") -> dict[str, Any]:
         d = self.parse_date(day)
-        entries = self.db.entries_for_date(d)
+        entries = self.db.effective_entries(self.db.entries_for_date(d))
         counts: dict[str, int] = {}
         for r in entries:
             counts[r["tag"]] = counts.get(r["tag"], 0) + 1

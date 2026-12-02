@@ -4,10 +4,11 @@ import os
 import re
 import html
 import sqlite3
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from db import Database
+from db import EVENT_TABLES, Database
 from location import current_tz
 
 
@@ -130,9 +131,16 @@ class Logs:
         content: str,
         extra: dict | None = None,
         when: datetime | None = None,
+        *,
+        source: str = "telegram",
+        uid: str | None = None,
     ) -> int | None:
         """Append the entry to JSONL and SQLite. Returns the entries row id
-        (None for metrics, which land in the metrics table instead)."""
+        (None for metrics, which land in the metrics table instead).
+
+        `source` records who wrote it ('telegram', 'claude', …). `uid` is a
+        stable id stored on both copies, so JSONL replay can't duplicate or drop
+        same-second entries; one is generated when not given."""
         # `when` backdates the entry (e.g. logging yesterday's habit today). It drives the
         # ts, the day bucket, and the JSONL file alike, so the DB date (ts[:10] on replay)
         # and the recovery log stay consistent with a normal same-day write.
@@ -142,6 +150,9 @@ class Logs:
             now.date().isoformat()
         )  # bucket by local (Jerusalem) day, matching ts
         entry = {"ts": ts, "tag": tag, "content": content, **(extra or {})}
+        if tag != "metric":
+            uid = uid or uuid.uuid4().hex
+            entry |= {"source": source, "uid": uid}
 
         # Durable capture FIRST: append to JSONL before touching SQLite, so a DB
         # failure (e.g. "database is locked") can never silently lose the reading.
@@ -167,10 +178,35 @@ class Logs:
             # Non-metric extras (e.g. a voice note's affect_features) ride on the
             # same row as the entry, mirroring the JSONL line above.
             extra_json = json.dumps(extra, ensure_ascii=False) if extra else ""
-            return self.db.insert_entry(ts, date_str, tag, content, extra_json)
+            return self.db.insert_entry(
+                ts, date_str, tag, content, extra_json, source=source, uid=uid
+            )
         except Exception:
             logger.exception("DB write FAILED (kept in JSONL for recovery): %s", entry)
             raise
+
+    def append_event(self, kind: str, fields: dict, uid: str | None = None) -> dict:
+        """Append one row to an append-only event table (db.EVENT_TABLES: entry
+        corrections, plans, plan overrides, task status). Same durability order
+        as write(): JSONL first (tagged `kind`, replayed by uid on startup), then
+        SQLite. Returns the stored record with its `id`."""
+        now = datetime.now(current_tz())
+        record = {
+            "uid": uid or uuid.uuid4().hex,
+            "ts": now.isoformat(timespec="seconds"),
+            **fields,
+        }
+        try:
+            with open(self._jsonl_path(now.date()), "a") as f:
+                f.write(json.dumps({"tag": kind, **record}, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.exception("Failed to append %s to JSONL: %s", kind, record)
+        try:
+            record["id"] = self.db.insert_event(kind, record)
+        except Exception:
+            logger.exception("DB write FAILED (kept in JSONL for recovery): %s", record)
+            raise
+        return record
 
     def write_metric(
         self, key: str, value, unit: str = "", when: datetime | None = None
@@ -274,6 +310,8 @@ class Logs:
         """
         have_metrics = self.db.existing_metric_keys()
         have_entries = self.db.existing_entry_keys()
+        have_uids = self.db.existing_entry_uids()
+        have_events = {kind: self.db.existing_event_uids(kind) for kind in EVENT_TABLES}
         inserted = 0
         for fp in sorted(Path(self.log_dir).glob("*.jsonl")):
             for line in fp.read_text().splitlines():
@@ -292,6 +330,17 @@ class Logs:
                     continue  # correction metadata, not an entry — lives in label_events
                 if tag == "food_negation":
                     continue  # append-only retraction metadata — lives in food_negations
+                if tag in EVENT_TABLES:
+                    # Phase 3 event rows: never entries; replayed into their own table.
+                    uid = e.get("uid")
+                    if not uid or uid in have_events[tag]:
+                        continue
+                    _, cols = EVENT_TABLES[tag]
+                    if all(c in e for c in cols):
+                        self.db.insert_event(tag, e)
+                        have_events[tag].add(uid)
+                        inserted += 1
+                    continue
                 date_str = ts[:10]
                 if tag == "metric" and e.get("key"):
                     k = (ts, e["key"])
@@ -307,14 +356,18 @@ class Logs:
                     have_metrics.add(k)
                     inserted += 1
                 elif tag != "metric":
+                    uid = e.get("uid")
                     k = (ts, tag)
-                    if k in have_entries:
+                    # New rows carry a uid and dedup on it, so two entries with the
+                    # same second and tag (a split message) both recover. Older
+                    # lines fall back to (ts, tag).
+                    if uid in have_uids if uid else k in have_entries:
                         continue
                     # Preserve non-core fields (e.g. affect_features) on recovery.
                     residual = {
                         key: v
                         for key, v in e.items()
-                        if key not in ("ts", "tag", "content")
+                        if key not in ("ts", "tag", "content", "source", "uid")
                     }
                     self.db.insert_entry(
                         ts,
@@ -322,8 +375,12 @@ class Logs:
                         tag,
                         str(e.get("content", "")),
                         json.dumps(residual, ensure_ascii=False) if residual else "",
+                        source=e.get("source", "telegram"),
+                        uid=uid,
                     )
                     have_entries.add(k)
+                    if uid:
+                        have_uids.add(uid)
                     inserted += 1
         if inserted:
             logger.info("sync_jsonl_to_db recovered %d row(s)", inserted)

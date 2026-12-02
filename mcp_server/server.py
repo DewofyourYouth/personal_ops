@@ -1,4 +1,4 @@
-"""Personal Ops MCP server (Phase 1: read-only).
+"""Personal Ops MCP server (read tools, plus append-only write tools since Phase 3).
 
 Exposes the deterministic read layer (`ops/ops_queries.py`) as MCP tools so a
 conversational client (Claude Code, Claude Desktop, later a Claude.ai custom
@@ -16,6 +16,7 @@ Environment:
     OPS_DATA_DIR               directory holding ops.db and the JSONL/agenda files
                                (default: <repo>/ops/log)
     HABITIFY_API_KEY           optional; enables live Habitify reads in get_state
+    MCP_READ_ONLY              "1" registers only the read tools (no writes at all)
   --http only:
     MCP_PUBLIC_URL             public origin, e.g. https://ops.example.com (no path)
     MCP_CONSENT_PASSWORD_HASH  from `python mcp_server/auth.py hash-password`
@@ -53,6 +54,7 @@ import location  # noqa: E402
 from db import Database  # noqa: E402
 from mcp_server.auth import SCOPE, AuthStore, OpsAuthProvider  # noqa: E402
 from ops_queries import OpsQueries, QueryError  # noqa: E402
+from ops_writes import OpsWrites  # noqa: E402
 
 INSTRUCTIONS = """\
 Personal Ops is one person's log: entries (tagged notes, tasks, food, check-ins),
@@ -60,8 +62,23 @@ metrics (weight, steps, mood, ...), habits and daily agendas. All dates are loca
 calendar days in the user's timezone. Every result includes an `assumptions` block
 listing the window, filters and sources that were used. Quote those when you report
 a number, and call the tool again with different parameters instead of adjusting
-numbers yourself. These tools are read-only.
+numbers yourself.
 """
+
+WRITE_INSTRUCTIONS = """
+Write tools only ever add records; nothing is edited or deleted in place.
+A correction or retraction is recorded alongside the original, with a reason, and
+every write is marked as coming from Claude. Write only what the user asked for or
+clearly confirmed: don't log your own inferences as entries. Pass an
+idempotency_key when you might retry, so a retry can't create a duplicate.
+"""
+
+_WRITE = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,  # append-only: nothing is overwritten or removed
+    idempotent_hint=False,
+    open_world_hint=False,
+)
 
 _READ_ONLY = ToolAnnotations(
     read_only_hint=True,
@@ -81,7 +98,9 @@ def _call(fn, *args, **kwargs) -> dict[str, Any]:
 
 
 def build_server(
-    queries: OpsQueries, auth_provider: OpsAuthProvider | None = None
+    queries: OpsQueries,
+    auth_provider: OpsAuthProvider | None = None,
+    writes: OpsWrites | None = None,
 ) -> MCPServer:
     """The MCP server. With `auth_provider`, it is also an OAuth authorization
     server: /mcp requires a bearer token and the OAuth endpoints plus the consent
@@ -104,7 +123,8 @@ def build_server(
         )
     server = MCPServer(
         name="personal-ops",
-        instructions=INSTRUCTIONS,
+        instructions=INSTRUCTIONS
+        + (WRITE_INSTRUCTIONS if writes else "These tools are read-only.\n"),
         auth=auth,
         auth_server_provider=auth_provider,
     )
@@ -155,9 +175,9 @@ def build_server(
     ) -> dict[str, Any]:
         """Tasks from the last `days` days (1–365, including today), oldest first.
 
-        Sources: #task log entries (kind "task_entry"; these have no completion
-        tracking yet, so they are always "open"), and daily agenda items (kind
-        "agenda_item"; status open, done or missed). With scope="all", backlog
+        Sources: #task log entries (kind "task_entry"; status is the latest
+        set_task_status call, "open" if none; "due" when the task named a day),
+        and daily agenda items (kind "agenda_item"; status open, done or missed). With scope="all", backlog
         items (kind "backlog_item", status "someday", no date window) are added.
         Weekly goals are never included.
 
@@ -167,7 +187,7 @@ def build_server(
             days: window length in days, counted back from today.
 
         Each item has an id like "entry:3788", "agenda:2026-07-06:1" or
-        "backlog:ab12cd34". Keep the id; later write tools will take it.
+        "backlog:ab12cd34". Pass it to set_task_status to change a status.
         """
         return _call(queries.list_tasks, status=status, scope=scope, days=days)
 
@@ -242,7 +262,165 @@ def build_server(
             include_noise=include_noise,
         )
 
+    if writes is not None:
+        _register_write_tools(server, writes)
     return server
+
+
+def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
+    @server.tool(annotations=_WRITE)
+    def log_entry(
+        tag: str,
+        content: str,
+        date: str = "today",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Add one entry to the log, the same as a Telegram message with that tag.
+
+        Use it only for something the user said or confirmed, in their words.
+
+        Args:
+            tag: one of insight, hypothesis, note, task, friction, win, backlog,
+                checkin, log, food, time, injection, skip, directive, discrete.
+                Not "habit": Habitify owns habits. Use "directive" only when the
+                user explicitly states a rule or policy for themselves.
+            content: the entry text (up to 4000 characters).
+            date: "today" (default), "yesterday" or YYYY-MM-DD, up to 30 days
+                back. Never the future. A backdated entry is stamped at noon.
+            idempotency_key: any string unique to this entry; repeating a call
+                with the same key returns the first entry (duplicate=true)
+                instead of logging it twice.
+
+        A "task" entry dated today whose text names a day ("tomorrow", "on
+        Sunday", "in 3 days", YYYY-MM-DD) is also scheduled. For tasks, prefer
+        add_task. A "food" entry logged here has no macro estimate, so it is not
+        counted in food totals.
+
+        Returns the stored entry (with its id) and `duplicate`.
+        """
+        return _call(
+            writes.log_entry, tag, content, day=date, idempotency_key=idempotency_key
+        )
+
+    @server.tool(annotations=_WRITE)
+    def record_correction(
+        entry_id: int,
+        reason: str,
+        tag: str | None = None,
+        content: str | None = None,
+        retract: bool = False,
+    ) -> dict[str, Any]:
+        """Correct or retract an existing entry. The original is kept.
+
+        The correction is recorded alongside the original entry, with your reason,
+        and every read tool shows the corrected version from then on: a retracted
+        entry disappears from results, and a corrected one shows the new tag or
+        content with corrected=true. The latest correction wins. A correction made
+        after a retraction brings the entry back.
+
+        Args:
+            entry_id: the entry's id, from get_entries or get_state.
+            reason: why, in a few words (required), e.g. "user: this was a task".
+            tag: the corrected tag (same tags as log_entry).
+            content: the corrected text.
+            retract: true to withdraw the entry entirely (an entry logged by
+                mistake). Don't combine it with tag or content.
+
+        A tag change is also recorded as classifier training data.
+        """
+        return _call(
+            writes.record_correction,
+            entry_id,
+            reason,
+            tag=tag,
+            content=content,
+            retract=retract,
+        )
+
+    @server.tool(annotations=_WRITE)
+    def add_task(
+        text: str,
+        due: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Add a task the user asked for. It's logged as a #task entry.
+
+        Args:
+            text: what to do, in the user's words (up to 500 characters).
+            due: optional: "today", "tomorrow" or YYYY-MM-DD. If omitted, a day
+                named in the text ("call mom on Sunday") is used. Due today puts
+                it on today's agenda. A later date sends it to the user in
+                Telegram as "📋 Due today" on the morning of that day.
+            idempotency_key: as in log_entry.
+
+        Returns task_id ("entry:N") for set_task_status, plus due and where it
+        was scheduled.
+        """
+        return _call(writes.add_task, text, due=due, idempotency_key=idempotency_key)
+
+    @server.tool(annotations=_WRITE)
+    def set_task_status(
+        task_id: str,
+        status: Literal["open", "done", "missed", "someday"],
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Record a task's new status. Earlier statuses stay in its history.
+
+        Args:
+            task_id: an id from list_tasks. "entry:N" (a #task entry) takes any
+                status. "agenda:YYYY-MM-DD:N" works only for today's agenda and
+                takes open, done or missed; it also updates the item Telegram
+                shows. Backlog items can't be changed here.
+            status: open, done, missed or someday.
+            note: optional context ("done early", "blocked on X").
+        """
+        return _call(writes.set_task_status, task_id, status, note=note)
+
+    @server.tool(annotations=_WRITE)
+    def commit_plan(
+        items: list[str],
+        date: str = "today",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Commit the user's plan for a day, after they've agreed to it.
+
+        Args:
+            items: the planned items, in order (1–30, up to 200 characters each).
+            date: "today" (default), "tomorrow" or YYYY-MM-DD, up to 60 days ahead.
+                Not in the past.
+            note: optional context for the plan (e.g. "light day: travelling").
+
+        For today, the items are added to today's agenda, which Telegram /agenda
+        shows. For a later day, they're sent as "📋 Due today" that morning.
+        Committing again for the same date adds a new plan that replaces the
+        earlier one: the result lists the plan ids it replaces. Items already
+        added to that day's agenda stay on it.
+        """
+        return _call(writes.commit_plan, items, day=date, note=note)
+
+    @server.tool(annotations=_WRITE)
+    def record_override(
+        item: str,
+        action: Literal["skipped", "deferred", "replaced", "added", "done_differently"],
+        reason: str,
+        date: str = "today",
+    ) -> dict[str, Any]:
+        """Record that the user departed from their committed plan for a day.
+
+        Use it when the user says they skipped, moved or changed something they
+        had planned. Their reasons are the signal for better plans later.
+
+        Args:
+            item: the plan item, matching its text in the plan (case doesn't
+                matter). For action="added", any new item.
+            action: skipped, deferred, replaced, added or done_differently.
+            reason: why, in the user's words where possible (required).
+            date: the plan's day: "today" (default), "yesterday" or YYYY-MM-DD.
+                Uses the latest plan committed for that day.
+
+        Doesn't change the agenda. Use set_task_status for that.
+        """
+        return _call(writes.record_override, item, action, reason, day=date)
 
 
 def _habitify_reader():
@@ -261,6 +439,7 @@ def build_http_app(
     password_hash: str,
     auth_db: str | Path,
     clock: Callable[[], float] = time.time,
+    writes: OpsWrites | None = None,
 ) -> Starlette:
     """The remote app: /mcp (bearer-protected), OAuth endpoints, /consent, /health.
 
@@ -275,7 +454,7 @@ def build_http_app(
             "(set MCP_HOSTNAME in .env; TLS terminates at Caddy)"
         )
     provider = OpsAuthProvider(AuthStore(auth_db), public_url, password_hash, clock)
-    return build_server(queries, provider).streamable_http_app(
+    return build_server(queries, provider, writes).streamable_http_app(
         stateless_http=True,
         json_response=True,
         transport_security=TransportSecuritySettings(
@@ -297,8 +476,17 @@ def main() -> None:
     queries = OpsQueries(
         Database(str(db_path), read_only=True), data_dir, habitify=_habitify_reader()
     )
+    writes = None
+    if os.getenv("MCP_READ_ONLY", "").strip() != "1":
+        from agenda import Agenda
+        from agenda_queue import AgendaQueue
+        from logs import Logs
+
+        writes = OpsWrites(
+            Logs(str(data_dir)), Agenda(str(data_dir)), AgendaQueue(str(data_dir))
+        )
     if "--http" not in sys.argv[1:]:
-        build_server(queries).run("stdio")
+        build_server(queries, writes=writes).run("stdio")
         return
 
     import uvicorn
@@ -308,6 +496,7 @@ def main() -> None:
         public_url=os.environ.get("MCP_PUBLIC_URL", ""),
         password_hash=os.environ.get("MCP_CONSENT_PASSWORD_HASH", ""),
         auth_db=os.getenv("MCP_AUTH_DB", str(data_dir / "mcp_auth.db")),
+        writes=writes,
     )
     # Bound to all interfaces *inside* the container; compose publishes no port,
     # so only Caddy on the internal Docker network can reach it.

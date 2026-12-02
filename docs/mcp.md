@@ -225,7 +225,7 @@ Claude.ai ──HTTPS──▶ Caddy (TLS, :443) ──HTTP, internal Docker net
 
 ### Deploying (one-time)
 
-1. **DNS:** an A record for the hostname (e.g. `ops.dewofyouryouth.com`) pointing
+1. **DNS:** an A record for the hostname (e.g. `ops.jacob-shore.com`) pointing
    to the VPS's public IP.
 2. **Firewalls:** open 80 and 443 in both layers. Port 80 is needed for Let's
    Encrypt's HTTP challenge and redirects.
@@ -235,22 +235,22 @@ Claude.ai ──HTTPS──▶ Caddy (TLS, :443) ──HTTP, internal Docker net
 3. **Password hash** (on your laptop): `python mcp_server/auth.py hash-password`
 4. **`.env` on the box** (`/opt/personal_ops/.env`):
    ```dotenv
-   MCP_HOSTNAME=ops.dewofyouryouth.com
+   MCP_HOSTNAME=ops.jacob-shore.com
    MCP_CONSENT_PASSWORD_HASH=scrypt:32768:8:1:…
    COMPOSE_PROFILES=mcp,ingest   # ingest = Apple Health /metrics on the same host
    INGEST_TOKEN=…                # openssl rand -hex 32 (only with ingest)
    ```
 5. **Deploy:** push to `main`, or `docker compose up -d --build` on the box. Caddy
    gets the certificate on its first request.
-6. **Check:** `curl https://ops.dewofyouryouth.com/health` → `{"status":"ok"}`, and
-   `curl -i https://ops.dewofyouryouth.com/mcp` → `401` with a `www-authenticate`
+6. **Check:** `curl https://ops.jacob-shore.com/health` → `{"status":"ok"}`, and
+   `curl -i https://ops.jacob-shore.com/mcp` → `401` with a `www-authenticate`
    header. With `ingest` on, `POST /metrics` goes to the Apple Health ingest API
    (see `DEPLOY.md` for the Shortcut setup).
 
 ### Adding the connector in Claude
 
 claude.ai → **Customize → Connectors → Add custom connector**:
-- URL: `https://ops.dewofyouryouth.com/mcp` (include `/mcp`)
+- URL: `https://ops.jacob-shore.com/mcp` (include `/mcp`)
 - Authentication: **Sign in**. OAuth client: **Register automatically** (DCR).
   Leave the client ID and secret blank. We don't advertise CIMD ("Claude's
   published identity"), so if that option is chosen Claude falls back to DCR
@@ -260,7 +260,7 @@ claude.ai → **Customize → Connectors → Add custom connector**:
 Once added on claude.ai, it's available in the desktop and phone apps too.
 
 From Claude Code instead of the local stdio server:
-`claude mcp add --transport http personal-ops-remote https://ops.dewofyouryouth.com/mcp`
+`claude mcp add --transport http personal-ops-remote https://ops.jacob-shore.com/mcp`
 (Claude Code uses the loopback redirect.)
 
 ### Operating it
@@ -272,3 +272,84 @@ From Claude Code instead of the local stdio server:
   `docker compose up -d mcp`. Existing tokens keep working until they expire or
   you revoke them.
 - **Logs:** `docker compose logs -f mcp caddy`
+
+## Phase 3: append-only write tools
+
+### What it does
+
+Claude can now write to the log, not just read it. Six tools:
+
+| Tool | Writes | Shows up in Telegram as |
+|---|---|---|
+| `log_entry(tag, content, date?)` | a new entry (`source='claude'`) | a normal entry: digests, `/fix`, mining |
+| `record_correction(entry_id, reason, tag?/content?/retract?)` | an `entry_events` row | nowhere yet (Phase 3b) |
+| `add_task(text, due?)` | a `#task` entry, plus the agenda or queue | `/agenda` today, or "📋 Due today" on the day |
+| `set_task_status(task_id, status)` | a `task_events` row (+ today's agenda file) | the agenda tick, for agenda items |
+| `commit_plan(items, date?)` | a `plans` row, plus the agenda or queue | `/agenda` / "📋 Due today" |
+| `record_override(item, action, reason, date?)` | a `plan_overrides` row | nowhere (it's signal for later) |
+
+There are deliberately no `update_*`, `delete_*` or SQL tools.
+
+### The append-only rule, concretely
+
+- **Nothing in `entries` is changed by these tools.** A correction or a
+  retraction is a new `entry_events` row (`op`, `fields`, `reason`, `source`).
+  Readers overlay them with `Database.effective_entries()`, in id order:
+  - `retract` hides the entry;
+  - `correct` replaces `tag` and/or `content` and marks it `corrected`;
+  - the latest event wins, so a correction after a retraction restores the entry.
+- **Plans are never edited.** Committing again for the same date adds a new plan,
+  and the latest one wins.
+- **A task's status is its latest `task_events` row** (or `open` if it has none).
+- **Every write carries `source`.** Existing rows were backfilled as `telegram`,
+  and the MCP server always writes `claude`, whatever the model asks for. To
+  review or undo everything Claude did: `SELECT … WHERE source = 'claude'` on
+  `entries`, `entry_events`, `plans`, `plan_overrides` and `task_events`.
+- **JSONL first, as before.** Each event is also a JSONL line tagged
+  `entry_event` / `plan` / `plan_override` / `task_event` with a `uid`, and
+  `sync_jsonl_to_db()` replays missing ones into their table by `uid`, never into
+  `entries`.
+
+### Concepts
+
+- **`uid` on entries.** Every new entry gets a UUID on both copies (SQLite and
+  JSONL). Replay used to deduplicate by `(ts, tag)`, which merged two entries
+  logged in the same second with the same tag (one split message) into one on
+  recovery. New lines deduplicate by `uid`; older lines still use `(ts, tag)`.
+- **Idempotency keys.** `log_entry` and `add_task` accept an
+  `idempotency_key`, stored as the uid `claude:entry:<key>`. A retried call
+  returns the first entry with `duplicate: true` instead of logging it twice.
+- **Validation in code** (`ops/ops_writes.py`, no MCP imports). A bad call
+  raises `WriteError` naming the field and the allowed values. The server
+  returns that text as a tool error, so the model can fix its call. Rules:
+  - **`habit`** can't be written: Habitify owns habits, and a local-only
+    completion would drift from it.
+  - **Dates:** entries can be backdated up to 30 days (stamped at noon, like
+    `/backdate`) but never future-dated; plans can be for today up to 60 days
+    ahead; task due dates can't be in the past.
+  - **`reason`** is required for corrections and overrides.
+  - **`agenda:` task ids** only work for today, because the agenda file is
+    per-day and keyed to today.
+- **Tag corrections are also training data.** They log a `label_events`
+  `reclassify` row with `source='claude'`, the same as a Reclassify tap.
+
+### Running it
+
+Write tools are on by default. `MCP_READ_ONLY=1` in `.env` registers only the read
+tools (the Phase 1/2 behaviour). The `mcp` container already mounts `ops/log`
+read-write. Reads still use a `mode=ro` connection; writes go through `Logs`, so
+the schema migrations run from whichever process starts first.
+
+### Known gaps
+
+- **Telegram doesn't see corrections yet.** The bot's own readers (digests,
+  `/fix`, mining) still read raw `entries`. Phase 3b moves
+  `ReclassifyHandlers` onto `entry_events` and switches those readers to the
+  effective view. It also makes `backfill_tags.py` emit retractions instead of
+  deleting.
+- **One OAuth scope.** The connector's token (`ops.read`) also allows writes.
+  Splitting this into separate read and write scopes would mean signing in
+  again.
+- **Two writers share the agenda files.** The bot and the MCP server both
+  write the per-day agenda JSON. A write from each in the same instant could
+  lose one; SQLite and JSONL writes are not affected.
