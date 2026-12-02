@@ -14,6 +14,7 @@ and baseline (baseline.json) remain as JSON files for now — they have their ow
 read/write logic and are small enough that SQLite doesn't add much there yet.
 """
 
+import json
 import sqlite3
 import threading
 from datetime import date
@@ -132,6 +133,88 @@ CREATE INDEX IF NOT EXISTS idx_food_negations_ref ON food_negations(ref_entry_id
 """
 
 
+# --- Phase 3: append-only writes (see docs/mcp.md, "Phase 3") ---
+# Corrections and retractions of an entry. The entries row is never mutated:
+# readers overlay these in id order (Database.effective_entries). `fields` is a
+# JSON object of the corrected columns (tag and/or content); empty for a retract.
+_CREATE_ENTRY_EVENTS = """
+CREATE TABLE IF NOT EXISTS entry_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid          TEXT NOT NULL UNIQUE,
+    ts           TEXT NOT NULL,
+    ref_entry_id INTEGER NOT NULL,
+    op           TEXT NOT NULL CHECK (op IN ('correct', 'retract')),
+    fields       TEXT NOT NULL DEFAULT '{}',
+    reason       TEXT NOT NULL,
+    source       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entry_events_ref ON entry_events(ref_entry_id);
+"""
+
+# A committed plan for a day. A later plan for the same date supersedes the
+# earlier one (latest wins); nothing is edited in place.
+_CREATE_PLANS = """
+CREATE TABLE IF NOT EXISTS plans (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid    TEXT NOT NULL UNIQUE,
+    ts     TEXT NOT NULL,
+    date   TEXT NOT NULL,
+    items  TEXT NOT NULL,
+    note   TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_date ON plans(date);
+"""
+
+# A recorded departure from a plan ("skipped the gym, deferred the deck").
+_CREATE_PLAN_OVERRIDES = """
+CREATE TABLE IF NOT EXISTS plan_overrides (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid     TEXT NOT NULL UNIQUE,
+    ts      TEXT NOT NULL,
+    plan_id INTEGER NOT NULL,
+    item    TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    reason  TEXT NOT NULL,
+    source  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_overrides_plan ON plan_overrides(plan_id);
+"""
+
+# Status changes for #task entries ("entry:<id>"). The current status of a task
+# is its latest event; with no events it is "open".
+_CREATE_TASK_EVENTS = """
+CREATE TABLE IF NOT EXISTS task_events (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid      TEXT NOT NULL UNIQUE,
+    ts       TEXT NOT NULL,
+    task_ref TEXT NOT NULL,
+    status   TEXT NOT NULL,
+    note     TEXT NOT NULL DEFAULT '',
+    source   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_events_ref ON task_events(task_ref);
+"""
+
+# JSONL tag → (table, columns) for the append-only event tables above. The
+# JSONL line is written first (as for entries) and replayed by uid on startup.
+EVENT_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "entry_event": (
+        "entry_events",
+        ("uid", "ts", "ref_entry_id", "op", "fields", "reason", "source"),
+    ),
+    "plan": ("plans", ("uid", "ts", "date", "items", "note", "source")),
+    "plan_override": (
+        "plan_overrides",
+        ("uid", "ts", "plan_id", "item", "action", "reason", "source"),
+    ),
+    "task_event": (
+        "task_events",
+        ("uid", "ts", "task_ref", "status", "note", "source"),
+    ),
+}
+
+
 class Database:
     def __init__(self, db_path: str, read_only: bool = False):
         """`read_only=True` opens the file with SQLite's `mode=ro` and skips schema
@@ -181,6 +264,10 @@ class Database:
         conn.executescript(_CREATE_WEIGHT_CACHE)
         conn.executescript(_CREATE_FOOD_SUMMARY)
         conn.executescript(_CREATE_FOOD_NEGATIONS)
+        conn.executescript(_CREATE_ENTRY_EVENTS)
+        conn.executescript(_CREATE_PLANS)
+        conn.executescript(_CREATE_PLAN_OVERRIDES)
+        conn.executescript(_CREATE_TASK_EVENTS)
         # Migration: entries.extra — optional JSON riding on the same row as the
         # entry it describes (e.g. a voice note's affect_features). ALTER has no
         # IF NOT EXISTS, so guard with the live column list.
@@ -189,6 +276,19 @@ class Database:
             conn.execute(
                 "ALTER TABLE entries ADD COLUMN extra TEXT NOT NULL DEFAULT ''"
             )
+        # Migration: entries.source (who wrote it — 'telegram' for every row that
+        # predates the column) and entries.uid (a stable id written to JSONL too,
+        # so replay dedups new rows by uid instead of the lossy (ts, tag)).
+        if "source" not in cols:
+            conn.execute(
+                "ALTER TABLE entries ADD COLUMN source TEXT NOT NULL DEFAULT 'telegram'"
+            )
+        if "uid" not in cols:
+            conn.execute("ALTER TABLE entries ADD COLUMN uid TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_uid ON entries(uid) "
+            "WHERE uid IS NOT NULL"
+        )
         # Migration: label_events.call_site — generalizes the table beyond the
         # classifier (see _CREATE_LABEL_EVENTS). Existing rows are all classifier
         # events, hence the default.
@@ -341,11 +441,20 @@ class Database:
         self.execute("UPDATE entries SET tag = ? WHERE id = ?", (tag, entry_id))
 
     def insert_entry(
-        self, ts: str, date_str: str, tag: str, content: str, extra_json: str = ""
+        self,
+        ts: str,
+        date_str: str,
+        tag: str,
+        content: str,
+        extra_json: str = "",
+        *,
+        source: str = "telegram",
+        uid: str | None = None,
     ) -> int:
         cur = self._conn().execute(
-            "INSERT INTO entries (ts, date, tag, content, extra) VALUES (?, ?, ?, ?, ?)",
-            (ts, date_str, tag, content, extra_json),
+            "INSERT INTO entries (ts, date, tag, content, extra, source, uid) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (ts, date_str, tag, content, extra_json, source, uid),
         )
         self._conn().commit()
         assert (
@@ -512,6 +621,85 @@ class Database:
             (r["ts"], r["key"])
             for r in self._conn().execute("SELECT ts, key FROM metrics")
         }
+
+    def entry_by_uid(self, uid: str) -> sqlite3.Row | None:
+        rows = self.query("SELECT * FROM entries WHERE uid = ?", (uid,))
+        return rows[0] if rows else None
+
+    def existing_entry_uids(self) -> set[str]:
+        return {
+            r["uid"]
+            for r in self._conn().execute(
+                "SELECT uid FROM entries WHERE uid IS NOT NULL"
+            )
+        }
+
+    # --- Append-only event tables (entry_events, plans, plan_overrides, task_events) ---
+
+    def insert_event(self, kind: str, record: dict) -> int:
+        """Insert one event row. `kind` is an EVENT_TABLES key; `record` must
+        carry every column listed there. Returns the row id."""
+        table, cols = EVENT_TABLES[kind]
+        cur = self._conn().execute(
+            f"INSERT INTO {table} ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))})",
+            tuple(record[c] for c in cols),
+        )
+        self._conn().commit()
+        assert cur.lastrowid is not None  # INSERT on an autoincrement table
+        return cur.lastrowid
+
+    def event_by_uid(self, kind: str, uid: str) -> sqlite3.Row | None:
+        table, _ = EVENT_TABLES[kind]
+        rows = self.query(f"SELECT * FROM {table} WHERE uid = ?", (uid,))
+        return rows[0] if rows else None
+
+    def existing_event_uids(self, kind: str) -> set[str]:
+        table, _ = EVENT_TABLES[kind]
+        return {r["uid"] for r in self._conn().execute(f"SELECT uid FROM {table}")}
+
+    def _has_table(self, name: str) -> bool:
+        return bool(
+            self.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (name,),
+            )
+        )
+
+    def effective_entries(self, rows: list) -> list[dict]:
+        """Overlay entry_events on raw entries rows: retracted entries are
+        dropped, corrected ones carry the corrected tag/content (latest event
+        wins) plus `corrected: True`. Order is preserved. Safe on a database
+        that predates entry_events (a read-only reader can't migrate it)."""
+        out = [dict(r) for r in rows]
+        if not out or not self._has_table("entry_events"):
+            return out
+        ids = [r["id"] for r in out]
+        events: dict[int, list] = {}
+        for chunk_start in range(0, len(ids), 500):
+            chunk = ids[chunk_start : chunk_start + 500]
+            for ev in self.query(
+                "SELECT ref_entry_id, op, fields FROM entry_events "
+                f"WHERE ref_entry_id IN ({','.join('?' * len(chunk))}) ORDER BY id",
+                tuple(chunk),
+            ):
+                events.setdefault(ev["ref_entry_id"], []).append(ev)
+        result = []
+        for row in out:
+            retracted = False
+            for ev in events.get(row["id"], []):
+                if ev["op"] == "retract":
+                    retracted = True
+                    continue
+                retracted = False  # a later correction un-retracts
+                fields = json.loads(ev["fields"] or "{}")
+                for key in ("tag", "content"):
+                    if key in fields:
+                        row[key] = fields[key]
+                row["corrected"] = True
+            if not retracted:
+                result.append(row)
+        return result
 
     def existing_entry_keys(self) -> set[tuple[str, str]]:
         """Set of (ts, tag) already in entries — used to dedup JSONL recovery."""
