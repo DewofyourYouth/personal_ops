@@ -22,9 +22,9 @@ Five tools, all read-only:
 | `get_trend(domain, metric, days, aggregation?)` | "How is my weight moving?" | `[{date, value}]`, oldest first, one point per day that has data |
 | `get_entries(date_from, date_to, tag?, include_noise)` | "What did I log last week?" | Inclusive range, max 92 days, `habit_missed` hidden unless asked |
 
-`get_trend` currently knows a fixed list: `health/weight`, `health/steps`,
-`health/sleep`, `state/mood`, `state/energy`. Phase 4 replaces that list with domains
-you define.
+`get_trend` started with a fixed list (`health/weight`, `health/steps`,
+`health/sleep`, `state/mood`, `state/energy`). Since Phase 4 it reads the domains
+you define in `ops/domains.json`, which ships with exactly that list.
 
 ### Data flow
 
@@ -394,3 +394,111 @@ before 3b were edited in place and stay that way; their history is in
 - **`ops_queries` (MCP reads) keeps its Python overlay** on raw rows, so it
   still works on a database the bot hasn't migrated yet. It applies the same
   rule as the view.
+
+## Phase 4: domains, guardrails, transparent analysis
+
+### What it does
+
+| Tool | Kind | Answers |
+|---|---|---|
+| `list_domains()` | read | "What do I track, and where does each number come from?" |
+| `lay_of_the_land(days=28, exclude_dates?)` | read | Per domain: each metric's latest value, trend and last touched |
+| `get_trend(domain, metric, days, aggregation?, exclude_dates?)` | read | Now any domain metric, not a fixed list |
+| `list_guardrails(include_retired?)` | read | Your rules, your words, what code checks, every version |
+| `check_guardrails(when="current", exclude_dates?)` | read | Kept / broken / pending per rule |
+| `guardrail_history(guardrail_id, periods=8, exclude_dates?)` | read | Adherence over time, with amendments |
+| `add_guardrail(guardrail_id, statement, rule)` | write | Records a rule you stated |
+| `amend_guardrail(guardrail_id, reason, rule?, statement?, retire?)` | write | Changes or retires one, with a reason |
+
+### Domains (`ops/domains.json`)
+
+You write this file; nothing generates or edits it. Each domain has 1–3
+metrics, and each metric has exactly one source:
+
+```json
+{"name": "religious", "description": "Davening and learning", "metrics": [
+  {"name": "shacharit", "source": {"habit": "Pray Shacharit"}},
+  {"name": "learning",  "source": {"tag": "insight", "contains": "yoma"}},
+  {"name": "mood",      "source": {"metric": "mood", "aggregation": "mean"},
+   "better": "up", "flat_within": 0.3}
+]}
+```
+
+- **`metric`**: readings in the metrics table, one value per day by
+  `aggregation` (`latest`, `max`, `min`, `mean`, `sum`). Days without a reading
+  are omitted.
+- **`tag`**: how many entries with that tag (corrections applied) were logged
+  each day, optionally only those containing some text. A day without one is 0.
+- **`habit`**: 1 on days the habit was done, else 0, from the local habit log
+  (Telegram habit entries plus synced Habitify completions), matched with the
+  habit's aliases.
+- Optional: `unit`, `description`, `better` (`up`/`down`, so the overview can
+  say improving or worsening), `flat_within` (an absolute change, in the
+  metric's unit, small enough to call the trend flat).
+
+The file is validated on every read; a mistake comes back as a tool error naming
+the domain, metric and field. It ships inside the image, so an edit goes live
+with the next deploy. `OPS_DOMAINS_FILE` overrides the path.
+
+### Guardrails
+
+A guardrail is stored as two things: your words (`statement`, never evaluated)
+and a structured rule that code checks against one domain metric:
+
+```json
+{"metric": "work/job_search", "period": "week", "measure": "days",
+ "op": ">=", "threshold": 3, "day_condition": {"op": ">", "value": 0}}
+```
+
+- **period**: `day`, `week` (Sunday–Saturday, like weekly goals) or `month`.
+- **measure**: `days` (days meeting `day_condition`, default "> 0"), `sum`,
+  `mean`, `max`, `min` or `latest`.
+- **Only defined metrics.** A rule naming a metric that isn't in
+  `domains.json` is rejected; the model is told to ask you to add the metric
+  rather than approximate it with another.
+- **Your rules only.** The tool descriptions tell the model to add or amend a
+  guardrail only when you explicitly ask, and to read back the `checks` line so
+  you can confirm it matches what you meant. Code can't verify who wrote the
+  words, so `source` is `claude` on every row; review with
+  `list_guardrails`.
+- **Append-only** (`guardrail_events`: `add` / `amend` / `retire`, each with a
+  reason, JSONL first and replayed by uid like the other events). A retired
+  guardrail keeps its history, and amending it brings it back.
+
+**Statuses.** `kept` / `broken` once decided. A running period can already be
+decided when the measure only moves one way: "≥ 3 days" reached on Tuesday is
+kept; "≤ 2 days" exceeded on Tuesday is broken. Otherwise `pending` until the
+period ends. Also `no_data` (finished, nothing to judge), `excluded` (every day
+excluded) and `invalid` (the metric was removed from `domains.json`).
+
+**History.** `guardrail_history` judges each finished period by the version in
+force at the end of that period, so a deliberate amendment shows up as a change
+of rule, not as drift. Periods from before the guardrail existed use its first
+version and are flagged `rule_applied_retroactively`. Adherence =
+kept / (kept + broken).
+
+### Transparent analysis
+
+Every analytical tool takes `exclude_dates` (`YYYY-MM-DD` or an inclusive
+`YYYY-MM-DD..YYYY-MM-DD`) and echoes exactly what it dropped in `assumptions`,
+alongside the window, the source of each number and the method. "Drop the sick
+week" is the same call again with `exclude_dates`, not the model adjusting
+numbers.
+
+The trend in `lay_of_the_land` is deliberately simple: the mean of the
+window's second half minus its first half, over days with data. It leaves out
+today, whose steps, counts and habits are still accumulating and would read as
+a drop (the latest value still includes today). It's `flat`
+within 2% of the first-half mean (or the metric's `flat_within`), and
+`insufficient_data` without data in both halves.
+
+### Known gaps
+
+- **Only the five original metrics are defined.** The religious, work,
+  Arabic, family and projects domains are yours to write in
+  `ops/domains.json`.
+- **No proration.** A partly excluded period is judged on its remaining days
+  against the full threshold; the result says how many days were counted and
+  excluded.
+- **Habit metrics use the local habit log**, which depends on the Habitify
+  sync having run; `get_state` alone also asks Habitify live.

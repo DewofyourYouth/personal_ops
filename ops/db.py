@@ -196,6 +196,24 @@ CREATE TABLE IF NOT EXISTS task_events (
 CREATE INDEX IF NOT EXISTS idx_task_events_ref ON task_events(task_ref);
 """
 
+# The user's guardrails (MCP Phase 4): add / amend / retire events, never edited.
+# A guardrail's current rule is its latest event with a rule; `statement` is the
+# user's own words, `rule` the JSON rule code checks (see ops/guardrails.py).
+_CREATE_GUARDRAIL_EVENTS = """
+CREATE TABLE IF NOT EXISTS guardrail_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid          TEXT NOT NULL UNIQUE,
+    ts           TEXT NOT NULL,
+    guardrail_id TEXT NOT NULL,
+    op           TEXT NOT NULL CHECK (op IN ('add', 'amend', 'retire')),
+    rule         TEXT,
+    statement    TEXT NOT NULL DEFAULT '',
+    reason       TEXT NOT NULL DEFAULT '',
+    source       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guardrail_events_gid ON guardrail_events(guardrail_id);
+"""
+
 # What every reader sees: entries with their entry_events applied. A retracted
 # entry is gone (unless a later correction restored it); a corrected one carries
 # the latest corrected tag and content, each field taken from the newest event
@@ -244,6 +262,10 @@ EVENT_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "task_event": (
         "task_events",
         ("uid", "ts", "task_ref", "status", "note", "source"),
+    ),
+    "guardrail_event": (
+        "guardrail_events",
+        ("uid", "ts", "guardrail_id", "op", "rule", "statement", "reason", "source"),
     ),
 }
 
@@ -301,6 +323,7 @@ class Database:
         conn.executescript(_CREATE_PLANS)
         conn.executescript(_CREATE_PLAN_OVERRIDES)
         conn.executescript(_CREATE_TASK_EVENTS)
+        conn.executescript(_CREATE_GUARDRAIL_EVENTS)
         # Migration: entries.extra — optional JSON riding on the same row as the
         # entry it describes (e.g. a voice note's affect_features). ALTER has no
         # IF NOT EXISTS, so guard with the live column list.

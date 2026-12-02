@@ -299,6 +299,11 @@ def test_mcp_tools_are_read_only_and_errors_are_readable(logs):
         "get_directives",
         "get_trend",
         "get_entries",
+        "list_domains",
+        "lay_of_the_land",
+        "list_guardrails",
+        "check_guardrails",
+        "guardrail_history",
     }
     assert all(t.annotations and t.annotations.read_only_hint for t in tools)
     assert not ok.is_error

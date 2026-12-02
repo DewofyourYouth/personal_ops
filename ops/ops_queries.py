@@ -20,13 +20,23 @@ import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, Protocol
 
+import guardrails as gr
 from db import Database
+from domains import (
+    DEFAULT_UNITS,
+    Aggregation,
+    Domain,
+    DomainConfigError,
+    MetricDef,
+    daily_series,
+    last_touched,
+    load_domains,
+)
 from habit_tracker import _matches, compute_streak, load_habit_logs_from_db
 from location import current_tz
 from logs import food_totals
@@ -46,7 +56,12 @@ NOISE_TAGS = frozenset({"habit_missed"})
 
 TASK_STATUSES = ("open", "done", "missed", "someday")
 
-Aggregation = Literal["latest", "max", "min", "mean"]
+MAX_EXCLUDED_DAYS = 1825
+LAY_OF_THE_LAND_MAX_DAYS = 365
+GUARDRAIL_HISTORY_MAX_PERIODS = 52
+# Below this relative change between the two halves of a window, a trend is
+# "flat" — unless the metric sets its own absolute `flat_within`.
+FLAT_THRESHOLD = 0.02
 
 
 class QueryError(ValueError):
@@ -58,61 +73,6 @@ class HabitifyReader(Protocol):
     """The one Habitify call get_state needs (HabitifyHabitSync satisfies it)."""
 
     def completions_for_date(self, target_date: str) -> dict[str, Any]: ...
-
-
-@dataclass(frozen=True)
-class TrendSpec:
-    domain: str
-    metric: str
-    key: str  # metrics.key in SQLite
-    unit: str
-    aggregation: Aggregation  # default way to collapse several readings in a day
-    description: str
-
-
-# The (domain, metric) pairs get_trend knows about. Phase 4 replaces this with
-# user-defined domains; until then it is a fixed, explicit list.
-TRENDS: dict[tuple[str, str], TrendSpec] = {
-    (s.domain, s.metric): s
-    for s in (
-        TrendSpec(
-            "health",
-            "weight",
-            "weight",
-            "kg",
-            "latest",
-            "body weight; the last reading of each day",
-        ),
-        TrendSpec(
-            "health",
-            "steps",
-            "steps",
-            "steps",
-            "max",
-            "daily step count; readings accumulate during the day, so the max is the day's total",
-        ),
-        TrendSpec("health", "sleep", "sleep", "h", "latest", "hours slept, as logged"),
-        TrendSpec(
-            "state",
-            "mood",
-            "mood",
-            "",
-            "mean",
-            "self-reported mood, on the scale it was logged in (usually 1–5)",
-        ),
-        TrendSpec(
-            "state",
-            "energy",
-            "energy",
-            "",
-            "mean",
-            "self-reported energy, on the scale it was logged in (usually 1–5)",
-        ),
-    )
-}
-
-# Default units for metric keys that were historically logged with an empty unit.
-_DEFAULT_UNITS = {"weight": "kg", "steps": "steps", "sleep": "h"}
 
 
 def _week_start(d: date) -> date:
@@ -128,16 +88,28 @@ def _to_number(value: str) -> float | None:
     return n if n == n else None  # drop NaN
 
 
-def _aggregate(values: list[float], how: Aggregation) -> float:
-    match how:
-        case "latest":
-            return values[-1]
-        case "max":
-            return max(values)
-        case "min":
-            return min(values)
-        case "mean":
-            return fmean(values)
+def _trend(
+    values: dict[str, float], start: date, end: date, flat_within: float | None = None
+) -> dict[str, Any]:
+    """Direction of a daily series: the mean of the window's second half
+    against its first half. Needs a value in each half."""
+    mid = start + timedelta(days=(end - start).days // 2)
+    first = [v for d, v in values.items() if d <= mid.isoformat()]
+    second = [v for d, v in values.items() if d > mid.isoformat()]
+    if not first or not second:
+        return {"direction": "insufficient_data"}
+    m1, m2 = fmean(first), fmean(second)
+    change = m2 - m1
+    if flat_within is not None:
+        flat = abs(change) <= flat_within
+    else:
+        flat = abs(change) <= FLAT_THRESHOLD * abs(m1) if m1 else change == 0
+    return {
+        "direction": "flat" if flat else ("up" if change > 0 else "down"),
+        "first_half_mean": round(m1, 2),
+        "second_half_mean": round(m2, 2),
+        "change": round(change, 2),
+    }
 
 
 class OpsQueries:
@@ -147,9 +119,13 @@ class OpsQueries:
         log_dir: str | Path,
         habitify: HabitifyReader | None = None,
         today: date | None = None,
+        domains: dict[str, Domain] | None = None,
     ) -> None:
         """`today` pins "today" for tests; by default it is the current date in
-        the active location's timezone (the same business day the bot writes to)."""
+        the active location's timezone (the same business day the bot writes to).
+        `domains` pins the domain definitions for tests; by default
+        ops/domains.json is read on every call, so an edit needs no restart."""
+        self._domains = domains
         self.db = db
         self.log_dir = Path(log_dir)
         self.habitify = habitify
@@ -175,6 +151,46 @@ class OpsQueries:
             raise QueryError(
                 f"{field}={value!r} is not a date. Use YYYY-MM-DD, 'today' or 'yesterday'."
             ) from None
+
+    def domains(self) -> dict[str, Domain]:
+        if self._domains is not None:
+            return self._domains
+        try:
+            return load_domains()
+        except DomainConfigError as exc:
+            raise QueryError(f"ops/domains.json: {exc}") from None
+
+    def metric_def(self, domain: str, metric: str) -> MetricDef:
+        try:
+            return gr.resolve_metric(f"{domain}/{metric}", self.domains())
+        except gr.RuleError as exc:
+            raise QueryError(str(exc).replace("rule.metric", "domain/metric")) from None
+
+    def parse_exclusions(self, values: list[str] | None) -> tuple[set[date], list[str]]:
+        """`exclude_dates` items: 'YYYY-MM-DD' or a range 'YYYY-MM-DD..YYYY-MM-DD'
+        (inclusive). Returns the set of days and the normalized list, echoed back
+        in assumptions so the caller sees exactly what was dropped."""
+        days: set[date] = set()
+        normalized: list[str] = []
+        for raw in values or []:
+            first, sep, last = (raw or "").strip().partition("..")
+            try:
+                a = date.fromisoformat(first.strip())
+                b = date.fromisoformat(last.strip()) if sep else a
+            except ValueError:
+                raise QueryError(
+                    f"exclude_dates item {raw!r} must be 'YYYY-MM-DD' or "
+                    "'YYYY-MM-DD..YYYY-MM-DD'."
+                ) from None
+            if b < a:
+                raise QueryError(f"exclude_dates range {raw!r} ends before it starts.")
+            days.update(a + timedelta(days=i) for i in range((b - a).days + 1))
+            normalized.append(f"{a}..{b}" if sep else a.isoformat())
+            if len(days) > MAX_EXCLUDED_DAYS:
+                raise QueryError(
+                    f"exclude_dates covers more than {MAX_EXCLUDED_DAYS} days."
+                )
+        return days, normalized
 
     def _base_assumptions(self) -> dict[str, Any]:
         return {
@@ -322,52 +338,276 @@ class OpsQueries:
         metric: str,
         days: int = 30,
         aggregation: Aggregation | None = None,
+        exclude_dates: list[str] | None = None,
     ) -> dict[str, Any]:
-        spec = TRENDS.get((domain.strip().lower(), metric.strip().lower()))
-        if spec is None:
-            raise QueryError(
-                f"Unknown trend {domain}/{metric}. Available: "
-                + ", ".join(f"{d}/{m}" for d, m in TRENDS)
-            )
+        m = self.metric_def(domain, metric)
         if not 1 <= days <= MAX_TREND_DAYS:
             raise QueryError(f"days must be between 1 and {MAX_TREND_DAYS}.")
-        how: Aggregation = aggregation or spec.aggregation
+        if aggregation is not None and m.kind != "metric":
+            raise QueryError(
+                f"{m.ref} counts {m.kind}s per day; aggregation only applies to "
+                "metric readings."
+            )
+        excluded, excluded_list = self.parse_exclusions(exclude_dates)
         end = self.today()
         start = end - timedelta(days=days - 1)
-        rows = self.db.query(
-            "SELECT date, ts, value FROM metrics WHERE key = ? AND date >= ? "
-            "AND date <= ? ORDER BY date, ts",
-            (spec.key, start.isoformat(), end.isoformat()),
-        )
-        by_day: dict[str, list[float]] = {}
-        unparseable = 0
-        for r in rows:
-            n = _to_number(r["value"])
-            if n is None:
-                unparseable += 1
-                continue
-            by_day.setdefault(r["date"], []).append(n)
-        points = [
-            {"date": d, "value": round(_aggregate(vals, how), 2)}
-            for d, vals in by_day.items()
-        ]
+        s = daily_series(self.db, m, start, end, excluded, aggregation)
         return {
-            "domain": spec.domain,
-            "metric": spec.metric,
-            "unit": spec.unit,
-            "description": spec.description,
-            "points": points,
+            "domain": m.domain,
+            "metric": m.name,
+            "unit": m.unit,
+            "description": m.description,
+            "points": [{"date": d, "value": v} for d, v in sorted(s.values.items())],
             "assumptions": {
                 **self._base_assumptions(),
                 "window_start": start.isoformat(),
                 "window_end": end.isoformat(),
                 "order": "oldest first",
-                "one_point_per": "day that has at least one reading",
-                "days_without_readings": "omitted, not zero-filled",
-                "aggregation_within_day": how,
-                "readings_used": sum(len(v) for v in by_day.values()),
-                "readings_skipped_unparseable": unparseable,
-                "source": f"metrics table, key={spec.key!r}",
+                "source": m.source_text(),
+                "days_without_data": (
+                    "counted as 0" if s.zero_filled else "omitted, not zero-filled"
+                ),
+                "excluded_dates": excluded_list,
+                **s.notes,
+            },
+        }
+
+    # --- Domains (Phase 4) ---
+
+    def list_domains(self) -> dict[str, Any]:
+        return {
+            "domains": [
+                {
+                    "domain": d.name,
+                    "description": d.description,
+                    "metrics": [m.as_dict() for m in d.metrics],
+                }
+                for d in self.domains().values()
+            ],
+            "assumptions": {
+                "source": "ops/domains.json, written by the user",
+            },
+        }
+
+    def lay_of_the_land(
+        self, days: int = 28, exclude_dates: list[str] | None = None
+    ) -> dict[str, Any]:
+        if not 4 <= days <= LAY_OF_THE_LAND_MAX_DAYS:
+            raise QueryError(f"days must be between 4 and {LAY_OF_THE_LAND_MAX_DAYS}.")
+        excluded, excluded_list = self.parse_exclusions(exclude_dates)
+        end = self.today()
+        start = end - timedelta(days=days - 1)
+        out = []
+        for d in self.domains().values():
+            metrics = []
+            for m in d.metrics:
+                s = daily_series(self.db, m, start, end, excluded)
+                # Trend over complete days only: today's steps, counts and habits
+                # are still accumulating and would read as a drop.
+                yesterday = end - timedelta(days=1)
+                complete = {
+                    k: v for k, v in s.values.items() if k <= yesterday.isoformat()
+                }
+                trend = _trend(complete, start, yesterday, m.flat_within)
+                if m.better and trend["direction"] in ("up", "down"):
+                    trend["assessment"] = (
+                        "improving" if trend["direction"] == m.better else "worsening"
+                    )
+                touched = last_touched(self.db, m, end)
+                real = {k: v for k, v in s.values.items() if not s.zero_filled or v > 0}
+                latest = max(real) if real else None
+                metrics.append(
+                    {
+                        **m.as_dict(),
+                        "latest": (
+                            {"date": latest, "value": real[latest]} if latest else None
+                        ),
+                        "trend": trend,
+                        "window_total" if s.zero_filled else "days_with_data": (
+                            round(sum(s.values.values()), 2)
+                            if s.zero_filled
+                            else len(s.values)
+                        ),
+                        "last_touched": touched,
+                    }
+                )
+            touched_dates = [x["last_touched"] for x in metrics if x["last_touched"]]
+            out.append(
+                {
+                    "domain": d.name,
+                    "description": d.description,
+                    "last_touched": max(touched_dates) if touched_dates else None,
+                    "metrics": metrics,
+                }
+            )
+        return {
+            "domains": out,
+            "assumptions": {
+                **self._base_assumptions(),
+                "window_start": start.isoformat(),
+                "window_end": end.isoformat(),
+                "excluded_dates": excluded_list,
+                "trend_method": (
+                    "over complete days only (the window minus today, which is "
+                    "still accumulating): mean of the second half minus the first half, over "
+                    "days with data; 'flat' when the change is within "
+                    f"{FLAT_THRESHOLD:.0%} of the first-half mean, or within the "
+                    "metric's own flat_within (in its unit) when set; "
+                    "'insufficient_data' without data in both halves"
+                ),
+                "latest": "the last day in the window with a reading, a nonzero count or the habit done",
+                "last_touched": "the same, looking back up to 365 days, ignoring exclusions",
+                "counts_and_habits": "days without an entry or the habit count as 0",
+            },
+        }
+
+    # --- Guardrails (Phase 4) ---
+
+    def _guardrails(self) -> dict[str, dict[str, Any]]:
+        if not self._has_table("guardrail_events"):
+            return {}
+        return gr.fold_events(
+            self.db.query("SELECT * FROM guardrail_events ORDER BY id")
+        )
+
+    def list_guardrails(self, include_retired: bool = False) -> dict[str, Any]:
+        out = []
+        for g in self._guardrails().values():
+            if not g["active"] and not include_retired:
+                continue
+            out.append(
+                {
+                    "id": g["id"],
+                    "statement": g.get("statement", ""),
+                    "rule": g["rule"],
+                    "checks": gr.describe_rule(g["rule"]),
+                    "active": g["active"],
+                    "created": g["created"],
+                    "versions": g["history"],
+                }
+            )
+        return {
+            "guardrails": out,
+            "assumptions": {
+                "source": "guardrail_events (append-only); current rule = latest version",
+                "include_retired": include_retired,
+            },
+        }
+
+    def _check_one(
+        self, rule: dict[str, Any], ref: date, excluded: set[date]
+    ) -> dict[str, Any]:
+        try:
+            m = gr.resolve_metric(rule["metric"], self.domains())
+        except gr.RuleError as exc:
+            return {"status": "invalid", "error": str(exc)}
+        start, end = gr.period_bounds(rule["period"], ref)
+        s = daily_series(self.db, m, start, min(end, self.today()), excluded)
+        return gr.evaluate(rule, s.values, start, end, self.today(), excluded)
+
+    def _reference_date(self, when: str) -> tuple[str, date | None]:
+        v = (when or "current").strip().lower()
+        if v in ("current", "previous"):
+            return v, None
+        d = self.parse_date(v, "when")
+        if d > self.today():
+            raise QueryError("when can't be in the future.")
+        return "date", d
+
+    def check_guardrails(
+        self, when: str = "current", exclude_dates: list[str] | None = None
+    ) -> dict[str, Any]:
+        mode, ref_date = self._reference_date(when)
+        excluded, excluded_list = self.parse_exclusions(exclude_dates)
+        today = self.today()
+        results = []
+        for g in self._guardrails().values():
+            if not g["active"]:
+                continue
+            period = g["rule"]["period"]
+            ref = ref_date or (
+                gr.previous_period(period, today) if mode == "previous" else today
+            )
+            rule, retroactive = gr.rule_in_effect(g, ref)
+            res = self._check_one(rule, ref, excluded)
+            results.append(
+                {
+                    "id": g["id"],
+                    "statement": g.get("statement", ""),
+                    "checks": gr.describe_rule(rule),
+                    **res,
+                    **({"rule_applied_retroactively": True} if retroactive else {}),
+                }
+            )
+        counts: dict[str, int] = {}
+        for r in results:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        return {
+            "results": results,
+            "summary": counts,
+            "assumptions": {
+                **self._base_assumptions(),
+                "when": when,
+                "periods": "each rule's own period (day / Sunday–Saturday week / month) containing the reference date",
+                "rule_version": "the version in force at the end of the reference date",
+                "excluded_dates": excluded_list,
+                "statuses": (
+                    "kept/broken = decided; pending = period still running; "
+                    "no_data = finished with nothing to judge; excluded = every day excluded"
+                ),
+            },
+        }
+
+    def guardrail_history(
+        self,
+        guardrail_id: str,
+        periods: int = 8,
+        exclude_dates: list[str] | None = None,
+    ) -> dict[str, Any]:
+        g = self._guardrails().get((guardrail_id or "").strip().lower())
+        if g is None:
+            raise QueryError(
+                f"No guardrail {guardrail_id!r}. Get ids from list_guardrails."
+            )
+        if not 1 <= periods <= GUARDRAIL_HISTORY_MAX_PERIODS:
+            raise QueryError(
+                f"periods must be between 1 and {GUARDRAIL_HISTORY_MAX_PERIODS}."
+            )
+        excluded, excluded_list = self.parse_exclusions(exclude_dates)
+        period = g["rule"]["period"]
+        ref = gr.previous_period(period, self.today())  # last finished period
+        rows = []
+        for _ in range(periods):
+            rule, retroactive = gr.rule_in_effect(g, gr.period_bounds(period, ref)[1])
+            res = self._check_one(rule, ref, excluded)
+            res["checks"] = gr.describe_rule(rule)
+            if retroactive:
+                res["rule_applied_retroactively"] = True
+            rows.append(res)
+            ref = gr.previous_period(rule["period"], ref)
+        rows.reverse()
+        decided = [r for r in rows if r["status"] in ("kept", "broken")]
+        kept = sum(r["status"] == "kept" for r in decided)
+        return {
+            "id": g["id"],
+            "statement": g.get("statement", ""),
+            "periods": rows,
+            "adherence": {
+                "kept": kept,
+                "decided": len(decided),
+                "rate": round(kept / len(decided), 2) if decided else None,
+            },
+            "amendments": [v for v in g["history"] if v["op"] != "add"],
+            "assumptions": {
+                **self._base_assumptions(),
+                "order": "oldest first; finished periods only (the current one is in check_guardrails)",
+                "rule_version": (
+                    "each period is judged by the version in force at its end; "
+                    "periods before the guardrail existed use its first version "
+                    "and are flagged rule_applied_retroactively"
+                ),
+                "adherence_rate": "kept / (kept + broken); no_data and excluded periods don't count",
+                "excluded_dates": excluded_list,
             },
         }
 
@@ -551,7 +791,7 @@ class OpsQueries:
         for r in rows:
             n = _to_number(r["value"])
             value: Any = n if n is not None else r["value"]
-            unit = r["unit"] or _DEFAULT_UNITS.get(r["key"], "")
+            unit = r["unit"] or DEFAULT_UNITS.get(r["key"], "")
             prev = out.get(r["key"])
             if r["key"] == "steps" and prev and n is not None:
                 if isinstance(prev["value"], float) and prev["value"] >= n:
