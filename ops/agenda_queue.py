@@ -19,7 +19,15 @@ class AgendaQueue:
         self.path.write_text(json.dumps(items, indent=2))
 
     def add(self, text: str, target_date: date) -> dict:
+        """Queue `text` for `target_date`. Adding the same text for the same day
+        again is a no-op (returns the existing entry)."""
         items = self.load()
+        for existing in items:
+            if (
+                existing["date"] == target_date.isoformat()
+                and existing["text"].strip().lower() == text.strip().lower()
+            ):
+                return existing
         entry = {
             "date": target_date.isoformat(),
             "text": text,
@@ -29,15 +37,20 @@ class AgendaQueue:
         self.save(items)
         return entry
 
-    def pop_for_today(self) -> list[str]:
-        """Remove and return all items queued for today."""
+    def pop_due(self, today: date | None = None) -> list[dict]:
+        """Remove and return every item queued for today or earlier. Overdue items
+        are included so a day the bot was down (or kept quiet for Shabbat) doesn't
+        silently drop them; each dict keeps its original "date"."""
         items = self.load()
-        today = date.today().isoformat()
-        due = [i["text"] for i in items if i["date"] == today]
-        remaining = [i for i in items if i["date"] != today]
+        cutoff = (today or date.today()).isoformat()
+        due = [i for i in items if i["date"] <= cutoff]
         if due:
-            self.save(remaining)
+            self.save([i for i in items if i["date"] > cutoff])
         return due
+
+    def pop_for_today(self) -> list[str]:
+        """Remove and return the text of every item due today (or overdue)."""
+        return [i["text"] for i in self.pop_due()]
 
     def pending(self) -> list[dict]:
         today = date.today().isoformat()

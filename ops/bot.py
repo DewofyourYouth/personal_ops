@@ -329,6 +329,15 @@ async def morning_plan():
     await agenda_feature.send_proposal(ALLOWED_USER)
 
 
+async def due_tasks():
+    """Every morning, regardless of agenda generation: queued tasks due today
+    (or overdue) move onto today's agenda and are sent as "📋 Due today". On
+    Shabbat it stays quiet; the items wait and go out the next morning."""
+    if shabbat_.quiet_now():
+        return
+    await agenda_feature.deliver_due(ALLOWED_USER)
+
+
 async def friday_candle_notification():
     if shabbat_.quiet_now():
         return
@@ -1139,6 +1148,7 @@ async def _post_init(application):
         LOG_DIR,
         {
             "morning_plan": morning_plan,
+            "due_tasks": due_tasks,
             "remind_upcoming": remind_upcoming,
             "check_reminders": check_reminders,
             "check_hypotheses": check_hypotheses,
@@ -1287,6 +1297,7 @@ def main():
     router = TextRouter(app.bot, services, shabbat_, ALLOWED_USER)
     router.agenda_feature = agenda_feature
     router.reclassify = reclassify_feature
+    reclassify_feature.task_due = router.task_due
     # Hand the grocery plugin to the router so confirmed voice transcripts opening
     # with "grocery"/"groceries" route into the list (the plugin owns the logic).
     router.grocery = next((p for p in plugins if hasattr(p, "handle_voice_text")), None)
