@@ -720,7 +720,7 @@ class Planner:
         return response.content[0].text.strip()
 
     def _db_schema_for_prompt(self) -> str:
-        """The live CREATE TABLE statements for every table in the log DB.
+        """The live CREATE TABLE/VIEW statements for every table in the log DB.
 
         Generated fresh from sqlite_master rather than hand-maintained, so the SQL
         the model writes never drifts from the real schema as columns get added
@@ -728,7 +728,7 @@ class Planner:
         before — a stale copy of a schema is worse than reading the real one).
         """
         rows = self.logs.db.query(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') "
             "AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
         )
         return "\n\n".join(r["sql"] for r in rows if r["sql"])
@@ -800,7 +800,9 @@ class Planner:
                     f"database. Today is {date.today().isoformat()}; dates are stored "
                     "as ISO 'YYYY-MM-DD' text, timestamps as ISO 8601 text.\n\n"
                     "Schema:\n" + self._db_schema_for_prompt() + "\n\n"
-                    "The 'entries' table holds every logged item — free text in "
+                    "Query the 'entries_effective' view, not the 'entries' table: "
+                    "it is every logged item with later corrections applied and "
+                    "retracted items removed. Free text is in "
                     "`content`, its category in `tag` (insight, hypothesis, note, "
                     "task, friction, win, checkin, habit, food, backlog, feedback, "
                     "log, ...). For 'what did I say about X' questions, search "
@@ -811,7 +813,7 @@ class Planner:
                     "Before answering a question that depends on what data exists "
                     "(especially anything exploratory, a correlation, or 'is X "
                     "tracked'), include a discovery query — `SELECT DISTINCT tag "
-                    "FROM entries` and/or `SELECT DISTINCT key FROM metrics` — "
+                    "FROM entries_effective` and/or `SELECT DISTINCT key FROM metrics` — "
                     "rather than guessing from column names alone and concluding "
                     "something isn't tracked when it might just be stored "
                     "somewhere non-obvious. If the question needs a correlation or "
@@ -893,7 +895,9 @@ class Planner:
             tags = sorted(
                 {
                     r["tag"]
-                    for r in self.logs.db.query("SELECT DISTINCT tag FROM entries")
+                    for r in self.logs.db.query(
+                        "SELECT DISTINCT tag FROM entries_effective"
+                    )
                 }
             )
         except Exception:
@@ -914,7 +918,9 @@ class Planner:
                 "assumption about what is or isn't tracked):"
             )
             if tags:
-                lines.append(f"- entries.tag values in use: {', '.join(tags)}")
+                lines.append(
+                    f"- entries_effective.tag values in use: {', '.join(tags)}"
+                )
             if keys:
                 lines.append(f"- metrics.key values in use: {', '.join(keys)}")
         return "\n".join(lines)

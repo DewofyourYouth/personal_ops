@@ -63,8 +63,8 @@ CREATE TABLE IF NOT EXISTS reminders (
 
 # Append-only correction/confirmation events. Originally classifier-only (a row
 # is training data — "this text should be labelled X" — and an audit trail: the
-# entry's first label survives here even after entries.tag is updated to the
-# corrected value). Generalized via the `call_site` column so other interpretive
+# entry's label at the time of the tap is kept as from_label; the correction
+# readers see is in entry_events). Generalized via the `call_site` column so other interpretive
 # calls (e.g. agenda-item extraction) can log corrections into the same table
 # without polluting the classifier's own retrain loop — every reader of this
 # table must filter by call_site (see Database.label_events_after).
@@ -196,6 +196,39 @@ CREATE TABLE IF NOT EXISTS task_events (
 CREATE INDEX IF NOT EXISTS idx_task_events_ref ON task_events(task_ref);
 """
 
+# What every reader sees: entries with their entry_events applied. A retracted
+# entry is gone (unless a later correction restored it); a corrected one carries
+# the latest corrected tag and content, each field taken from the newest event
+# that set it, and `corrected` = 1. Same rule as Database.effective_entries,
+# which the MCP server uses on raw rows. The raw `entries` row is never changed.
+# Dropped and recreated on every start so a changed definition takes effect.
+_CREATE_ENTRIES_EFFECTIVE = """
+DROP VIEW IF EXISTS entries_effective;
+CREATE VIEW entries_effective AS
+SELECT
+    e.id, e.ts, e.date,
+    COALESCE(
+        (SELECT json_extract(v.fields, '$.tag') FROM entry_events v
+          WHERE v.ref_entry_id = e.id AND v.op = 'correct'
+            AND json_extract(v.fields, '$.tag') IS NOT NULL
+          ORDER BY v.id DESC LIMIT 1),
+        e.tag) AS tag,
+    COALESCE(
+        (SELECT json_extract(v.fields, '$.content') FROM entry_events v
+          WHERE v.ref_entry_id = e.id AND v.op = 'correct'
+            AND json_extract(v.fields, '$.content') IS NOT NULL
+          ORDER BY v.id DESC LIMIT 1),
+        e.content) AS content,
+    e.extra, e.source, e.uid,
+    EXISTS (SELECT 1 FROM entry_events v
+             WHERE v.ref_entry_id = e.id AND v.op = 'correct') AS corrected
+FROM entries e
+WHERE COALESCE(
+    (SELECT v.op FROM entry_events v WHERE v.ref_entry_id = e.id
+      ORDER BY v.id DESC LIMIT 1),
+    'correct') = 'correct';
+"""
+
 # JSONL tag → (table, columns) for the append-only event tables above. The
 # JSONL line is written first (as for entries) and replayed by uid on startup.
 EVENT_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -299,6 +332,8 @@ class Database:
                 "DEFAULT 'classifier'"
             )
         conn.commit()
+        # After the column migrations: the view selects extra/source/uid.
+        conn.executescript(_CREATE_ENTRIES_EFFECTIVE)
 
     # --- Weight cache ---
     # Both the computed figures and the LLM synopsis are cached keyed on the latest
@@ -440,6 +475,25 @@ class Database:
     def update_entry_tag(self, entry_id: int, tag: str) -> None:
         self.execute("UPDATE entries SET tag = ? WHERE id = ?", (tag, entry_id))
 
+    def update_entry_content(self, entry_id: int, content: str) -> None:
+        self.execute("UPDATE entries SET content = ? WHERE id = ?", (content, entry_id))
+
+    @property
+    def _entries(self) -> str:
+        """The relation entry readers select from: the `entries_effective` view
+        (corrections applied, retractions hidden). Falls back to raw `entries`
+        only for a read-only reader opened on a database that predates the view
+        — a read-only connection can't create it."""
+        if getattr(self, "_entries_src", None) is None:
+            has_view = self.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'view' "
+                "AND name = 'entries_effective'"
+            )
+            if not has_view:
+                return "entries"  # not cached: the bot may create it any moment
+            self._entries_src = "entries_effective"
+        return self._entries_src
+
     def insert_entry(
         self,
         ts: str,
@@ -463,11 +517,16 @@ class Database:
         return cur.lastrowid
 
     def entry_by_id(self, entry_id: int) -> sqlite3.Row | None:
-        rows = self.query("SELECT * FROM entries WHERE id = ?", (entry_id,))
+        """The entry as readers see it (corrections applied). None if it doesn't
+        exist or was retracted."""
+        rows = self.query(f"SELECT * FROM {self._entries} WHERE id = ?", (entry_id,))
         return rows[0] if rows else None
 
-    def update_entry_content(self, entry_id: int, content: str) -> None:
-        self.execute("UPDATE entries SET content = ? WHERE id = ?", (content, entry_id))
+    def raw_entry_by_id(self, entry_id: int) -> sqlite3.Row | None:
+        """The entry exactly as first written, ignoring entry_events — for code
+        that must see retracted entries too (e.g. restoring one)."""
+        rows = self.query("SELECT * FROM entries WHERE id = ?", (entry_id,))
+        return rows[0] if rows else None
 
     def latest_entry(self, exclude_tags: tuple[str, ...] = ()) -> sqlite3.Row | None:
         """The most recent entry, skipping the given tags — used by /fix to find
@@ -475,7 +534,8 @@ class Database:
         placeholders = ",".join("?" * len(exclude_tags))
         where = f"WHERE tag NOT IN ({placeholders})" if exclude_tags else ""
         rows = self.query(
-            f"SELECT * FROM entries {where} ORDER BY id DESC LIMIT 1", exclude_tags
+            f"SELECT * FROM {self._entries} {where} ORDER BY id DESC LIMIT 1",
+            exclude_tags,
         )
         return rows[0] if rows else None
 
@@ -536,7 +596,7 @@ class Database:
         return (
             self._conn()
             .execute(
-                "SELECT * FROM entries WHERE tag = ? ORDER BY ts",
+                f"SELECT * FROM {self._entries} WHERE tag = ? ORDER BY ts",
                 (tag,),
             )
             .fetchall()
@@ -566,7 +626,7 @@ class Database:
         return (
             self._conn()
             .execute(
-                "SELECT * FROM entries WHERE date = ? ORDER BY ts",
+                f"SELECT * FROM {self._entries} WHERE date = ? ORDER BY ts",
                 (d.isoformat(),),
             )
             .fetchall()
@@ -576,7 +636,7 @@ class Database:
         return (
             self._conn()
             .execute(
-                "SELECT * FROM entries WHERE date >= ? AND date <= ? ORDER BY date, ts",
+                f"SELECT * FROM {self._entries} WHERE date >= ? AND date <= ? ORDER BY date, ts",
                 (start.isoformat(), end.isoformat()),
             )
             .fetchall()
@@ -763,13 +823,19 @@ class Database:
         conn.commit()
 
     def earliest_entry_date(self) -> date | None:
-        row = self._conn().execute("SELECT MIN(date) as d FROM entries").fetchone()
+        row = (
+            self._conn()
+            .execute(f"SELECT MIN(date) as d FROM {self._entries}")
+            .fetchone()
+        )
         return date.fromisoformat(row["d"]) if row and row["d"] else None
 
     def earliest_entry_date_with_tag(self, tag: str) -> date | None:
         row = (
             self._conn()
-            .execute("SELECT MIN(date) as d FROM entries WHERE tag = ?", (tag,))
+            .execute(
+                f"SELECT MIN(date) as d FROM {self._entries} WHERE tag = ?", (tag,)
+            )
             .fetchone()
         )
         return date.fromisoformat(row["d"]) if row and row["d"] else None

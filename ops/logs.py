@@ -261,6 +261,41 @@ class Logs:
             call_site,
         )
 
+    def correct_entry(
+        self,
+        entry_id: int,
+        fields: dict,
+        reason: str,
+        source: str = "telegram",
+    ) -> dict:
+        """Append a correction of an entry's tag and/or content to entry_events.
+        The entries row and its JSONL line stay as written; readers see the
+        correction through the `entries_effective` view."""
+        return self.append_event(
+            "entry_event",
+            {
+                "ref_entry_id": entry_id,
+                "op": "correct",
+                "fields": json.dumps(fields, ensure_ascii=False),
+                "reason": reason,
+                "source": source,
+            },
+        )
+
+    def retract_entry(self, entry_id: int, reason: str, source: str) -> dict:
+        """Append a retraction: the entry disappears from every reader, but the
+        row and its JSONL line stay, and a later correction restores it."""
+        return self.append_event(
+            "entry_event",
+            {
+                "ref_entry_id": entry_id,
+                "op": "retract",
+                "fields": "{}",
+                "reason": reason,
+                "source": source,
+            },
+        )
+
     def rewrite_jsonl_entry(
         self,
         ts: str,

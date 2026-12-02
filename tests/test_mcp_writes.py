@@ -119,8 +119,10 @@ def test_correction_is_overlaid_and_original_row_untouched(logs, writes):
     entry_id = logs.write("note", "call the plumber")
     writes.record_correction(entry_id, "user: this was a task", tag="task")
 
-    raw = logs.db.entry_by_id(entry_id)
+    raw = logs.db.raw_entry_by_id(entry_id)
     assert (raw["tag"], raw["content"]) == ("note", "call the plumber")
+    # The bot's readers see it through the entries_effective view.
+    assert logs.db.entry_by_id(entry_id)["tag"] == "task"
 
     got = queries(logs).get_entries("today", "today")["entries"]
     assert [(e["tag"], e.get("corrected")) for e in got] == [("task", True)]

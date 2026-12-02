@@ -260,7 +260,8 @@ class ReminderHandlers:
 
     def _checkin_logged_within(self, minutes: int) -> bool:
         rows = self.logs.db.query(
-            "SELECT ts FROM entries WHERE tag = 'checkin' ORDER BY ts DESC LIMIT 1"
+            "SELECT ts FROM entries_effective WHERE tag = 'checkin' "
+            "ORDER BY ts DESC LIMIT 1"
         )
         if not rows:
             return False

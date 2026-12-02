@@ -1,8 +1,8 @@
 """Weekly active-learning pass for the local embedding-KNN classifier.
 
 The KNN classifier (classifier.py) has no trained weights — "retraining" it
-means updating its reference set, which is rebuilt from entries.tag. Because a
-reclassify tap already corrects entries.tag at the moment it happens, the
+means updating its reference set, which is rebuilt from the entries_effective
+view. Because a reclassify tap appends its correction the moment it happens, the
 corrected/confirmed texts flow into the reference set for free; what this job
 adds is the active-learning bookkeeping:
 
@@ -173,7 +173,7 @@ def run_retrain(db) -> dict:
     ts = datetime.now(current_tz()).isoformat(timespec="seconds")
     db.record_retrain_run(ts, last_event_id, len(events), json.dumps(summary))
     # The live classifier rebuilds its reference set (which now includes the
-    # corrected/confirmed texts via entries.tag) on next use.
+    # corrected/confirmed texts via entries_effective) on next use.
     classifier.reset_singleton()
     logger.info("retrain: %s", summary)
     return summary
