@@ -88,6 +88,15 @@ def start(
         id="check_hypotheses",
         replace_existing=True,
     )
+    # Unsure classifications, checked in one batch (Phase 5b).
+    scheduler.add_job(
+        jobs["review_batch"],
+        "cron",
+        hour=21,
+        minute=0,
+        id="review_batch",
+        replace_existing=True,
+    )
     scheduler.add_job(
         jobs["daily_digest"],
         "cron",
