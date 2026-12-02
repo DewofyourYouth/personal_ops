@@ -556,3 +556,35 @@ remove, so the first step is measuring.
   items per message).
 - **An unsure #task** isn't put on the agenda or queue from a guess. Its due
   date is scheduled when the review (or a picker tap) confirms it as a task.
+
+### 5c: split once, threads, corrections by number
+
+- **Multi-item messages** (`TextRouter._split`, `threads.split_lines` /
+  `validate_split`): separate lines or bullets split deterministically; a single
+  paragraph is only sent to the model when it has two or more sentences and at
+  least 15 words. The model chooses where to cut, never what to say: a split
+  is accepted only if every item is a verbatim piece of the message, in order,
+  covering at least 80% of it. Each item is classified and written as its own
+  entry, and the reply is numbered ("Logged 3: 1. #win — … 2. #task — …").
+  If any item would need its own flow (food's estimate, a habit, a hypothesis,
+  feedback, a plugin tag) or is `#discrete` (never echoed), the message is
+  handled whole, as before. Once logged, the items are frozen: corrections
+  address them by number and never re-split.
+- **Threads** (`ops/threads.py`, tables `threads` and `bot_messages`): every
+  message that logs something opens the chat's thread (its text, the bot's
+  replies, the entry ids), and each bot reply is mapped to those entries. A
+  thread closes on an unrelated message or after 15 minutes.
+- **Corrections are operations.** A swipe-reply to a bot message targets that
+  message's entries. Otherwise a message that reads like a correction ("2 is
+  a task", "no, it was 60 minutes", "delete 3"; a regex gate, so ordinary logs
+  never pay for a model call) targets the open thread. The model gets the
+  thread and the numbered entries and returns only `correct(n, tag?,
+  content?)` / `retract(n)`. Code validates them (n in range, a real tag, an
+  actual change) and applies them as `entry_events` (plus a `label_event` for
+  a tag change, source `user_text`). Entries no operation names can't change;
+  the reply echoes only what changed ("✏️ 2: #note → #task"). If the model
+  says it isn't a correction, the message is logged normally.
+- **Model:** both calls use the same Haiku model as the other quick calls in
+  `llm.py` (`_FAST_MODEL`).
+- **Not covered:** moving an entry to another date. "The first one was
+  yesterday" can only change its text.
