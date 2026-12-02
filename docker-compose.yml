@@ -55,7 +55,10 @@ services:
     env_file: .env
     environment:
       OPS_DATA_DIR: /app/ops/log
-      MCP_PUBLIC_URL: https://${MCP_HOSTNAME:?set MCP_HOSTNAME in .env}
+      # Not `${MCP_HOSTNAME:?…}`: Compose evaluates required-variable checks for
+      # every service even when its profile is off, which broke the bot's deploy.
+      # The server itself refuses to start without a real hostname instead.
+      MCP_PUBLIC_URL: https://${MCP_HOSTNAME:-}
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Jerusalem
     volumes:
@@ -77,7 +80,7 @@ services:
     profiles: ["mcp"]
     restart: unless-stopped
     environment:
-      MCP_HOSTNAME: ${MCP_HOSTNAME:?set MCP_HOSTNAME in .env}
+      MCP_HOSTNAME: ${MCP_HOSTNAME:-}
     ports:
       - "80:80"
       - "443:443"

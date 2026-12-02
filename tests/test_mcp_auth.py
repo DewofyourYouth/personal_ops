@@ -377,3 +377,20 @@ def test_password_hash_roundtrip_and_bad_config():
     assert not auth.verify_password("nope", PASSWORD_HASH)
     with pytest.raises(ValueError, match="hash-password"):
         auth.OpsAuthProvider(auth.AuthStore(":memory:"), PUBLIC, "")
+
+
+@pytest.mark.parametrize(
+    "url", ["https://", "", "http://ops.test", "https://ops.test/mcp"]
+)
+def test_http_app_refuses_a_missing_or_bad_public_url(tmp_path, url):
+    """Regression: with MCP_HOSTNAME unset, Compose yields MCP_PUBLIC_URL=https://.
+    The server must refuse to start rather than serve under an empty host."""
+    location.init(str(tmp_path))
+    logs = Logs(str(tmp_path))
+    with pytest.raises(SystemExit, match="MCP_HOSTNAME"):
+        build_http_app(
+            OpsQueries(Database(logs.db.path, read_only=True), tmp_path),
+            public_url=url,
+            password_hash=PASSWORD_HASH,
+            auth_db=tmp_path / "a.db",
+        )
