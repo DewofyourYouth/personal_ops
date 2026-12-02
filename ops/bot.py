@@ -37,6 +37,7 @@ from planner import Planner
 from plugins import build_plugins, collect_jobs
 from reclassify_handlers import ReclassifyHandlers
 from review_handlers import ReviewHandlers
+from threads import ThreadStore
 from reminder_handlers import ReminderHandlers
 from reminders import Reminders
 from shabbat import Shabbat
@@ -316,7 +317,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if try_handle_text and await try_handle_text(update, text):
             return
 
-    await router.process_text(text, update.message.reply_text, chat_id=chat_id)
+    replied = update.message.reply_to_message
+    await router.process_text(
+        text,
+        update.message.reply_text,
+        chat_id=chat_id,
+        reply_to_message_id=replied.message_id if replied else None,
+    )
 
 
 # --- Scheduled morning plan ---
@@ -1328,6 +1335,7 @@ def main():
     # voice flows. It commits user-added agenda items through the agenda feature.
     global router
     router = TextRouter(app.bot, services, shabbat_, ALLOWED_USER)
+    router.threads = ThreadStore(logs.db)
     router.agenda_feature = agenda_feature
     router.reclassify = reclassify_feature
     reclassify_feature.task_due = router.task_due

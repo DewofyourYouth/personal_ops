@@ -32,11 +32,19 @@ import voice
 from food_registry import parse_composition
 from habit_handlers import exact_habit_match, match_habit
 from habitify import HabitifyError
-from llm import classify_entry, parse_queue_entry, transcribe_with_language_detection
+import threads as threads_mod
+from llm import (
+    classify_entry,
+    parse_queue_entry,
+    propose_corrections,
+    split_message,
+    transcribe_with_language_detection,
+)
 from location import current_tz
 from media import send_sticker
 from tags import PREFIXES
 from task_due import TaskDue, describe_due
+from threads import ThreadStore
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
     Application,
@@ -759,6 +767,9 @@ class TextRouter:
         self.food_registry = services.food_registry
         # "#task … tomorrow" → queued for tomorrow's agenda (see task_due.py).
         self.task_due = TaskDue(self.agenda, self.queue)
+        # Phase 5c thread state (set by bot.py). None = no corrections-by-number
+        # and no multi-item split, e.g. in tests that don't need them.
+        self.threads: ThreadStore | None = None
         self.shabbat = shabbat
         self.allowed_user = allowed_user
         # Set by bot.py once both features exist — process_text commits user-added
@@ -1620,18 +1631,144 @@ class TextRouter:
         )
 
     async def process_text(
-        self, text: str, reply, chat_id: int = 0, extra: dict | None = None
+        self,
+        text: str,
+        reply,
+        chat_id: int = 0,
+        extra: dict | None = None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         """Handle one message's text. Timed as a "text" trace unless it is part
         of a voice note's trace already (see latency.py)."""
         if latency.current() is not None:
-            await self._process_text(text, reply, chat_id, extra)
+            await self._process_in_thread(
+                text, reply, chat_id, extra, reply_to_message_id
+            )
             return
         trace = latency.start("text")
         try:
-            await self._process_text(text, reply, chat_id, extra)
+            await self._process_in_thread(
+                text, reply, chat_id, extra, reply_to_message_id
+            )
         finally:
             latency.finish(self.logs.db, trace)
+
+    async def _process_in_thread(
+        self,
+        text: str,
+        reply,
+        chat_id: int,
+        extra: dict | None,
+        reply_to_message_id: int | None,
+    ) -> None:
+        """Phase 5c: a follow-up that corrects the open thread (or the bot
+        message it replies to) is applied as operations on numbered entries;
+        anything else is processed normally, and whatever it logs becomes the
+        chat's new open thread, with each bot reply mapped to its entries."""
+        if self.threads is None or not chat_id:
+            await self._process_text(text, reply, chat_id, extra)
+            return
+        with latency.stage("correction"):
+            lines = await threads_mod.try_correct(
+                self.threads,
+                self.logs,
+                propose_corrections,
+                chat_id,
+                text,
+                reply_to_message_id,
+            )
+        if lines:
+            await reply("\n".join(lines))
+            return
+
+        before = self._max_entry_id()
+        sent: list[tuple[Any, str]] = []
+
+        async def tracking_reply(msg, **kw):
+            message = await reply(msg, **kw)
+            sent.append((message, msg))
+            return message
+
+        await self._process_text(text, tracking_reply, chat_id, extra)
+
+        entry_ids = [
+            r["id"]
+            for r in self.logs.db.query(
+                "SELECT id FROM entries WHERE id > ? AND tag NOT IN "
+                "('edit', 'reminder', 'agenda', 'habit_missed') ORDER BY id",
+                (before,),
+            )
+        ]
+        if not entry_ids:
+            return
+        turns = [{"role": "user", "text": text}] + [
+            {"role": "bot", "text": str(msg)} for _, msg in sent
+        ]
+        self.threads.open_thread(chat_id, entry_ids, turns)
+        for message, _ in sent:
+            message_id = getattr(message, "message_id", None)
+            if isinstance(message_id, int):
+                self.threads.remember_message(chat_id, message_id, entry_ids)
+
+    def _max_entry_id(self) -> int:
+        rows = self.logs.db.query("SELECT COALESCE(MAX(id), 0) AS m FROM entries")
+        return rows[0]["m"]
+
+    # Tags a split item may land on. Anything with its own flow (food's
+    # estimate/confirm, Habitify, hypothesis evaluation, feedback, plugin tags)
+    # or its own privacy (#discrete is never echoed back) makes the message
+    # fall back to being handled whole, as before.
+    _SPLIT_SIMPLE_TAGS = frozenset(
+        {"note", "insight", "task", "friction", "win", "checkin", "log", "backlog"}
+    )
+
+    async def _split(self, text: str) -> list[str]:
+        """Multi-item message → items (each a verbatim piece of the text), or []
+        to keep it whole. Lines/bullets split deterministically; one paragraph
+        only asks the model when it might hold several items."""
+        if self.threads is None:
+            return []
+        items = threads_mod.split_lines(text)
+        if items:
+            return items
+        if not threads_mod.might_hold_several(text):
+            return []
+        try:
+            with latency.stage("split"):
+                proposed = await split_message(text)
+        except Exception:
+            return []
+        return threads_mod.validate_split(text, proposed)
+
+    async def _log_items(self, items: list[str], reply, extra: dict | None) -> bool:
+        """Log each split item as its own entry and echo them numbered.
+        Returns False (nothing written) if any item needs its own flow."""
+        classified = []
+        for item in items:
+            with latency.stage("classify"):
+                tag, content, confidence = await self._classify_entry_with_llm(item)
+            if tag not in self._SPLIT_SIMPLE_TAGS:
+                return False
+            classified.append((tag, content, confidence))
+        lines = [f"Logged {len(items)}:"]
+        for n, (tag, content, confidence) in enumerate(classified, 1):
+            item_extra = dict(extra) if (extra and n == 1) else {}
+            note = ""
+            if self._is_low_confidence(confidence):
+                item_extra["review"] = {
+                    "guess": tag,
+                    "confidence": round(confidence or 0, 2),
+                }
+                note = " (unsure, in tonight's review)"
+            elif tag == "task" and (due := self.task_due.schedule(content)):
+                item_extra["due"] = due.isoformat()
+                note = f" 📅 due {describe_due(due, date.today())}"
+            with latency.stage("write"):
+                self.logs.write(tag, content, extra=item_extra or None)
+            lines.append(f"{n}. #{tag} — {content}{note}")
+        lines.append("Reply to fix one, e.g. “2 is a task”.")
+        await reply("\n".join(lines))
+        return True
 
     async def _process_text(
         self, text: str, reply, chat_id: int = 0, extra: dict | None = None
@@ -2034,6 +2171,11 @@ class TextRouter:
         # above. On a hit, dispatches through the same code the explicit
         # command uses; on a miss, falls straight through to classification.
         if await self._try_dispatch_known_intent(text, lower, update_chat_id, reply):
+            return
+
+        # Multi-item message: split once into separate entries, then frozen.
+        items = await self._split(text)
+        if items and await self._log_items(items, reply, extra):
             return
 
         # standard log entry — match prefix keyword regardless of trailing punctuation/case

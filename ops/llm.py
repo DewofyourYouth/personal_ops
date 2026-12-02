@@ -22,7 +22,7 @@ import anthropic
 import openai
 import requests
 
-from tags import BASE_CLASSIFICATION_TAGS
+from tags import BASE_CLASSIFICATION_TAGS, TAGS
 
 logger = logging.getLogger(__name__)
 
@@ -346,4 +346,125 @@ async def parse_queue_entry(text: str) -> dict | None:
     for block in response.content:
         if block.type == "tool_use":
             return block.input
+    return None
+
+
+# --- Phase 5c: splitting and id-based corrections (see threads.py) ---
+# Both calls only *propose*; threads.py validates every item/operation in code.
+
+_FAST_MODEL = "claude-haiku-4-5-20251001"
+
+
+async def split_message(text: str) -> list[str] | None:
+    """Propose where to cut one message into separate log items. Returns the
+    items as exact pieces of the text, or None/[] to keep it whole."""
+    client = anthropic.AsyncAnthropic()
+    response = await client.messages.create(
+        model=_FAST_MODEL,
+        max_tokens=600,
+        tools=[
+            {
+                "name": "split",
+                "description": "Split a personal log message into independent items, or keep it whole.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Each item copied EXACTLY from the message, in order, "
+                                "no rewording. Empty array = keep the message whole."
+                            ),
+                        }
+                    },
+                    "required": ["items"],
+                },
+            }
+        ],
+        tool_choice={"type": "tool", "name": "split"},
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "This is one message to a personal logging bot. Split it only "
+                    "if it reports clearly separate things that would be logged on "
+                    "their own (e.g. a win, then a task, then something eaten). "
+                    "Keep one reflection, feeling or story whole even if it has "
+                    "several sentences. When in doubt, don't split. Copy each item "
+                    "verbatim.\n\n"
+                    f"Message: {text}"
+                ),
+            }
+        ],
+    )
+    for block in response.content:
+        if block.type == "tool_use":
+            return block.input.get("items") or []
+    return None
+
+
+async def propose_corrections(
+    turns: list[dict], entries: list[dict], message: str
+) -> list | None:
+    """Turn a follow-up message into operations on numbered entries:
+    correct(item, tag?, content?) or retract(item). Returns [] when the
+    message isn't a correction of these entries."""
+    client = anthropic.AsyncAnthropic()
+    response = await client.messages.create(
+        model=_FAST_MODEL,
+        max_tokens=600,
+        tools=[
+            {
+                "name": "apply",
+                "description": "Operations on the numbered entries; empty if the message is not a correction of them.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "operations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "op": {
+                                        "type": "string",
+                                        "enum": ["correct", "retract"],
+                                    },
+                                    "item": {"type": "integer"},
+                                    "tag": {"type": "string"},
+                                    "content": {
+                                        "type": "string",
+                                        "description": "the full corrected text of that entry",
+                                    },
+                                },
+                                "required": ["op", "item"],
+                            },
+                        }
+                    },
+                    "required": ["operations"],
+                },
+            }
+        ],
+        tool_choice={"type": "tool", "name": "apply"},
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "A personal logging bot just logged the numbered entries below. "
+                    "Decide whether the user's new message corrects them. If it does, "
+                    "return only the operations needed: change an entry's tag and/or "
+                    "its full text, or retract it. Touch only entries the user "
+                    "refers to. If the message is a new log rather than a correction, "
+                    "return no operations.\n\n"
+                    f"Valid tags: {', '.join(t.name for t in TAGS if t.name != 'habit')}\n"
+                    f"Conversation so far: {json.dumps(turns, ensure_ascii=False)}\n"
+                    f"Entries: {json.dumps(entries, ensure_ascii=False)}\n"
+                    f"New message: {message}"
+                ),
+            }
+        ],
+    )
+    for block in response.content:
+        if block.type == "tool_use":
+            return block.input.get("operations") or []
     return None
