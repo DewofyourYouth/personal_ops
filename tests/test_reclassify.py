@@ -1,12 +1,15 @@
 """Tests for the reclassification feature — the correction loop is load-bearing:
-label_events feeds the weekly retrain, entries.tag drives every reader in the
-app, and the JSONL/DB pair must stay consistent or startup recovery resurrects
-stale rows (the exact bug backfill_tags documents).
+label_events feeds the weekly retrain, and the entry_events correction is what
+every reader (via entries_effective) sees. Nothing is rewritten, so startup
+recovery can't resurrect a stale row.
 """
 
 import json
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "ops"))
 
@@ -43,7 +46,7 @@ def test_reclassify_appends_event_and_updates_live_tag(tmp_path):
     from_label = handlers.apply_reclassify(entry_id, "insight")
 
     assert from_label == "log"
-    # live tag corrected — every reader keys off entries.tag
+    # readers see the corrected tag (entries_effective)
     assert logs.db.entry_by_id(entry_id)["tag"] == "insight"
     # append-only correction event with the original label preserved
     events = logs.db.label_events_after(0)
@@ -73,9 +76,10 @@ def test_confirm_is_its_own_event_type(tmp_path):
 
 
 def test_reclassify_keeps_jsonl_and_db_consistent(tmp_path):
-    """Regression guard: sync_jsonl_to_db dedups by (ts, tag). If the JSONL line
-    kept the old tag after a reclassify, the next startup sync would re-insert
-    the stale row as a duplicate entry."""
+    """Regression guard: a reclassify used to rewrite the row and the JSONL line,
+    and a missed JSONL rewrite resurrected the stale row on the next sync. Now
+    neither is touched: the correction is an entry_event, replay adds nothing,
+    and readers see the new tag."""
     logs, handlers = _make(tmp_path)
     entry_id = logs.write("log", "shipped the deploy")
     handlers.apply_reclassify(entry_id, "win")
@@ -83,7 +87,9 @@ def test_reclassify_keeps_jsonl_and_db_consistent(tmp_path):
     assert logs.sync_jsonl_to_db() == 0
     rows = logs.db.query("SELECT * FROM entries")
     assert len(rows) == 1
-    assert rows[0]["tag"] == "win"
+    assert rows[0]["tag"] == "log"  # raw row as written
+    assert logs.db.entry_by_id(entry_id)["tag"] == "win"
+    assert [r["id"] for r in logs.db.entries_by_tag("win")] == [entry_id]
 
 
 def test_label_event_jsonl_lines_never_replay_into_entries(tmp_path):
@@ -101,16 +107,23 @@ def test_label_event_jsonl_lines_never_replay_into_entries(tmp_path):
     assert len(logs.db.query("SELECT * FROM entries")) == 1
 
 
-def test_content_edit_updates_db_and_jsonl(tmp_path):
+@pytest.mark.asyncio
+async def test_content_edit_is_an_appended_correction(tmp_path):
+    """Phase 3b: an ✏️ Edit reply appends an entry_event; the raw row and its
+    JSONL line keep the original text, and replay doesn't resurrect anything."""
     logs, _ = _make(tmp_path)
     entry_id = logs.write("note", "call the dentst")
-    entry = logs.db.entry_by_id(entry_id)
-    logs.db.update_entry_content(entry_id, "call the dentist")
-    logs.rewrite_jsonl_entry(
-        entry["ts"], entry["content"], new_content="call the dentist"
-    )
+    handlers = ReclassifyHandlers(AsyncMock(), logs, allowed_user=1)
+    handlers._awaiting_edit[42] = entry_id
+    update = MagicMock()
+    update.effective_chat.id = 42
+    update.message.text = "call the dentist"
+    update.message.reply_text = AsyncMock()
+
+    assert await handlers.try_handle_edit_reply(update)
 
     assert logs.db.entry_by_id(entry_id)["content"] == "call the dentist"
+    assert logs.db.raw_entry_by_id(entry_id)["content"] == "call the dentst"
     assert logs.sync_jsonl_to_db() == 0  # no stale resurrection
 
 

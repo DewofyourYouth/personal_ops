@@ -261,47 +261,40 @@ class Logs:
             call_site,
         )
 
-    def rewrite_jsonl_entry(
+    def correct_entry(
         self,
-        ts: str,
-        content: str,
-        *,
-        new_tag: str | None = None,
-        new_content: str | None = None,
-    ) -> bool:
-        """Rewrite the JSONL line matching (ts, content) with a new tag/content.
+        entry_id: int,
+        fields: dict,
+        reason: str,
+        source: str = "telegram",
+    ) -> dict:
+        """Append a correction of an entry's tag and/or content to entry_events.
+        The entries row and its JSONL line stay as written; readers see the
+        correction through the `entries_effective` view."""
+        return self.append_event(
+            "entry_event",
+            {
+                "ref_entry_id": entry_id,
+                "op": "correct",
+                "fields": json.dumps(fields, ensure_ascii=False),
+                "reason": reason,
+                "source": source,
+            },
+        )
 
-        Same convention as backfill_tags: sync_jsonl_to_db dedups replay by
-        (ts, tag), so retagging/rewriting the DB row alone would make the next
-        startup sync RE-INSERT the stale line as a duplicate. The append-only
-        audit trail for corrections lives in label_events, not here.
-        Returns True if a line was changed.
-        """
-        fp = self._jsonl_path(date.fromisoformat(ts[:10]))
-        if not fp.exists():
-            return False
-        lines = fp.read_text().splitlines()
-        out, changed = [], False
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except Exception:
-                out.append(line)
-                continue
-            if not changed and obj.get("ts") == ts and obj.get("content") == content:
-                changed = True
-                if new_tag is not None:
-                    obj["tag"] = new_tag
-                if new_content is not None:
-                    obj["content"] = new_content
-                out.append(json.dumps(obj, ensure_ascii=False))
-            else:
-                out.append(line)
-        if changed:
-            fp.write_text("\n".join(out) + "\n")
-        return changed
+    def retract_entry(self, entry_id: int, reason: str, source: str) -> dict:
+        """Append a retraction: the entry disappears from every reader, but the
+        row and its JSONL line stay, and a later correction restores it."""
+        return self.append_event(
+            "entry_event",
+            {
+                "ref_entry_id": entry_id,
+                "op": "retract",
+                "fields": "{}",
+                "reason": reason,
+                "source": source,
+            },
+        )
 
     def sync_jsonl_to_db(self) -> int:
         """Replay JSONL entries that never made it into SQLite (e.g. a write

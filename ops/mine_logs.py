@@ -134,6 +134,15 @@ def canonical_habit(name: str) -> str:
     return (core or stripped).casefold()
 
 
+def _entries_relation(c) -> str:
+    """`entries_effective` (corrections applied, retractions hidden) when the DB
+    has it — any DB the bot has opened does — else raw `entries`."""
+    has_view = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'entries_effective'"
+    ).fetchone()
+    return "entries_effective" if has_view else "entries"
+
+
 def load_days(c) -> dict[str, dict]:
     """One record per calendar day with the numeric series and same-day text/habits."""
     days: dict[str, dict] = defaultdict(
@@ -171,7 +180,9 @@ def load_days(c) -> dict[str, dict]:
             rec["sleep"] = n
     for d, kcal in c.execute("SELECT date, kcal FROM food_summary"):
         days[d]["kcal"] = kcal
-    for tag, content, d in c.execute("SELECT tag, content, date FROM entries"):
+    for tag, content, d in c.execute(
+        f"SELECT tag, content, date FROM {_entries_relation(c)}"
+    ):
         rec = days[d]
         if tag == "habit":
             rec["habits"].add(canonical_habit(content))
@@ -792,7 +803,8 @@ def load_affect_pairs(c, max_gap_minutes: float = AFFECT_MAX_GAP_MIN) -> list[di
     ]
     pairs = []
     for ts, extra in c.execute(
-        "SELECT ts, extra FROM entries WHERE extra LIKE '%affect_features%'"
+        f"SELECT ts, extra FROM {_entries_relation(c)} "
+        "WHERE extra LIKE '%affect_features%'"
     ):
         try:
             features = json.loads(extra)["affect_features"]

@@ -80,7 +80,8 @@ class StalenessChecker:
             )
         else:
             rows = self._db.query(
-                "SELECT ts FROM entries WHERE tag = ? ORDER BY ts DESC LIMIT 1",
+                "SELECT ts FROM entries_effective WHERE tag = ? "
+                "ORDER BY ts DESC LIMIT 1",
                 (track,),
             )
         if not rows:

@@ -342,14 +342,55 @@ the schema migrations run from whichever process starts first.
 
 ### Known gaps
 
-- **Telegram doesn't see corrections yet.** The bot's own readers (digests,
-  `/fix`, mining) still read raw `entries`. Phase 3b moves
-  `ReclassifyHandlers` onto `entry_events` and switches those readers to the
-  effective view. It also makes `backfill_tags.py` emit retractions instead of
-  deleting.
 - **One OAuth scope.** The connector's token (`ops.read`) also allows writes.
   Splitting this into separate read and write scopes would mean signing in
   again.
 - **Two writers share the agenda files.** The bot and the MCP server both
   write the per-day agenda JSON. A write from each in the same instant could
   lose one; SQLite and JSONL writes are not affected.
+
+## Phase 3b: the bot on the same append-only rule
+
+Phase 3 made Claude's writes append-only; 3b does the same for the bot, so
+Telegram and Claude.ai see one log.
+
+### What changed
+
+- **`entries_effective` view** (`ops/db.py`). It applies `entry_events` to
+  `entries` in SQL, by the same rule as `effective_entries()`: retracted entries
+  are gone, each of `tag`/`content` comes from the newest correction that set it,
+  `corrected` is 1 when any correction applied. It is dropped and recreated on
+  every start. `tests/test_entries_effective.py` pins the two implementations to
+  each other.
+- **Every bot reader uses it.** `entry_by_id`, `latest_entry` (`/fix`),
+  `entries_by_tag` (the KNN reference set), `entries_for_date`/`_range`
+  (digests, habits, food, time, weight) and `earliest_entry_date*` select from
+  the view, as do the check-in freshness check, staleness, mining and the
+  `/ask` SQL planner (whose prompt now names the view). `raw_entry_by_id` is
+  the one way to read a row as first written; `record_correction` uses it so a
+  retracted entry can still be restored.
+- **Reclassify and ✏️ Edit append a correction** (`Logs.correct_entry`,
+  `source='telegram'`) instead of updating the row and rewriting its JSONL line.
+  The `label_events` row is still written, so the retrain loop is unchanged.
+  `update_entry_tag`, `update_entry_content`, `delete_entry` and
+  `rewrite_jsonl_entry` are gone.
+- **`backfill_tags.py --apply`** appends corrections (retag) and retractions
+  (noise) with `source='backfill'`. `--rename` no longer rewrites `label_events`
+  history: corrections to a retired label are skipped by the retrain loop anyway.
+
+### Rule of thumb now
+
+Entries rows and JSONL lines are written once and never changed. To change what
+an entry says, append a correction (`Logs.correct_entry`) or a retraction
+(`Logs.retract_entry`); readers pick it up through the view. Rows reclassified
+before 3b were edited in place and stay that way; their history is in
+`label_events`.
+
+### Known gaps
+
+- **A correction from Claude doesn't refresh the bot's classifier cache.** The
+  MCP server is another process, so the KNN reference set picks up a Claude tag
+  correction at the next weekly retrain or bot restart, not instantly.
+- **`ops_queries` (MCP reads) keeps its Python overlay** on raw rows, so it
+  still works on a database the bot hasn't migrated yet. It applies the same
+  rule as the view.

@@ -2,14 +2,15 @@
 `#values` rows, and purge pure-noise entries (reminder-nudge prompts, "reminder dismissed").
 
 Why this is careful:
-- Readers use SQLite, but `sync_jsonl_to_db` replays the append-only JSONL and dedups by
-  (ts, tag). Retagging the DB alone would make the next sync RE-INSERT the stale row as a
-  duplicate. So every change is applied to the DB *and* the matching JSONL line together.
+- Nothing is edited or deleted. A retag is appended as a correction and a noise row as a
+  retraction (entry_events, source "backfill", JSONL first like every write); readers see
+  the result through the `entries_effective` view, and any of it can be undone by
+  appending another correction.
 - The DB file is copied to ops/log/ops.db.bak-<ts> before any write.
 - Dry-run by default: prints the full proposal and changes nothing. Re-run with --apply.
 
 Proposals:
-- Noise (nudge prompt / "reminder dismissed" / mojibake) → DELETE.
+- Noise (nudge prompt / "reminder dismissed" / mojibake) → DELETE (a retraction).
 - `#values` → `#directive` when it reads as an instruction to the app; otherwise routed
   through the normal classifier (personal/emotional content → checkin/insight; anything
   opening "discreet/discrete" → discrete).
@@ -17,14 +18,13 @@ Proposals:
   are left as `#log`.
 
     venv/bin/python ops/backfill_tags.py            # dry-run
-    venv/bin/python ops/backfill_tags.py --apply    # mutate DB + JSONL (after backup)
+    venv/bin/python ops/backfill_tags.py --apply    # append the corrections (after backup)
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import re
 import shutil
 from collections import Counter
@@ -37,6 +37,7 @@ load_dotenv()
 
 from classifier import _MOJIBAKE_RE, _NUDGE_PREFIX, _is_junk  # noqa: E402
 from db import Database  # noqa: E402
+from logs import Logs  # noqa: E402
 from llm import classify_entry  # noqa: E402
 from text_router import TextRouter, _is_nutrition_breakdown  # noqa: E402
 
@@ -90,33 +91,17 @@ async def propose_tag(content: str, source_tag: str) -> str:
         return source_tag  # keep on failure
 
 
-def _update_jsonl(ts: str, old_tag: str, content: str, new_tag: str | None) -> bool:
-    """Rewrite (or drop, if new_tag is None) the JSONL line matching this entry.
-    Returns True if a line was changed. Matches on (ts, content) within the day's file."""
-    fp = LOG_DIR / f"{ts[:10]}.jsonl"
-    if not fp.exists():
-        return False
-    lines = fp.read_text().splitlines()
-    out, changed = [], False
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            out.append(line)
-            continue
-        if not changed and obj.get("ts") == ts and obj.get("content") == content:
-            changed = True
-            if new_tag is None:
-                continue  # drop the line
-            obj["tag"] = new_tag
-            out.append(json.dumps(obj, ensure_ascii=False))
+def apply_changes(logs: Logs, changes: list[tuple]) -> int:
+    """Append one entry_event per proposed change: DELETE → retract, a tag → correct.
+    Returns the number applied."""
+    for _id, _ts, old, _content, act in changes:
+        if act == "DELETE":
+            logs.retract_entry(_id, f"backfill: noise (was #{old})", source="backfill")
         else:
-            out.append(line)
-    if changed:
-        fp.write_text("\n".join(out) + "\n")
-    return changed
+            logs.correct_entry(
+                _id, {"tag": act}, f"backfill: #{old} → #{act}", source="backfill"
+            )
+    return len(changes)
 
 
 def is_pure_noise(content: str) -> bool:
@@ -134,7 +119,7 @@ def is_pure_noise(content: str) -> bool:
 def collect_noise(db) -> list[tuple]:
     """All entries whose content is pure noise — proposed for DELETE. No LLM, no retag."""
     changes = []
-    for r in db.query("SELECT id, ts, tag, content FROM entries"):
+    for r in db.query("SELECT id, ts, tag, content FROM entries_effective"):
         if is_pure_noise(r["content"]):
             changes.append((r["id"], r["ts"], r["tag"], r["content"], "DELETE"))
     return changes
@@ -143,7 +128,9 @@ def collect_noise(db) -> list[tuple]:
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "--apply", action="store_true", help="mutate DB + JSONL (default: dry-run)"
+        "--apply",
+        action="store_true",
+        help="append the corrections/retractions (default: dry-run)",
     )
     ap.add_argument(
         "--tags", default="log,values", help="comma-separated source tags to review"
@@ -161,12 +148,13 @@ async def main() -> None:
     ap.add_argument(
         "--rename",
         metavar="OLD:NEW",
-        help="mechanical tag rename (no classification): retag every OLD row as NEW, "
-        "in the DB, the JSONL, and label_events (so retrain history stays consistent)",
+        help="mechanical tag rename (no classification): a correction to NEW for "
+        "every row currently tagged OLD",
     )
     args = ap.parse_args()
 
-    db = Database(str(DB_PATH))
+    logs = Logs(str(LOG_DIR))
+    db: Database = logs.db
 
     if args.rename:
         old, new = args.rename.split(":", 1)
@@ -210,25 +198,8 @@ async def main() -> None:
     shutil.copy2(DB_PATH, backup)
     print(f"\nBacked up DB → {backup}")
 
-    applied = 0
-    for _id, ts, old, content, act in changes:
-        if act == "DELETE":
-            db.delete_entry(_id)
-            _update_jsonl(ts, old, content, None)
-        else:
-            db.update_entry_tag(_id, act)
-            _update_jsonl(ts, old, content, act)
-        applied += 1
-    if args.rename:
-        old, new = args.rename.split(":", 1)
-        db.execute(
-            "UPDATE label_events SET from_label = ? WHERE from_label = ?", (new, old)
-        )
-        db.execute(
-            "UPDATE label_events SET to_label = ? WHERE to_label = ?", (new, old)
-        )
-        print(f"Renamed {old} → {new} in label_events.")
-    print(f"Applied {applied} changes to DB + JSONL.")
+    applied = apply_changes(logs, changes)
+    print(f"Appended {applied} corrections/retractions (source 'backfill').")
 
 
 if __name__ == "__main__":

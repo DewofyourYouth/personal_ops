@@ -58,7 +58,7 @@ python ops/bot.py
 
 `ops/bot.py` is the entry point for the Telegram bot using `python-telegram-bot`. It accepts messages only from the user identified by `OPS_CHAT_ID`.
 
-Each incoming message is parsed for a prefix (e.g. `insight:`, `friction:`, `task:`, `note:`, `checkin` — canonical list in `ops/tags.py`) and mapped to a tag; un-prefixed messages go through the hybrid classifier (`OPS_CLASSIFIER`, default `hybrid`). Entries land in SQLite plus the day's JSONL file. IMPORTANT: SQLite and JSONL must be changed together — `sync_jsonl_to_db()` replays any JSONL line missing from the DB on startup, so a DB-only retag/delete silently resurrects. The log directory is gitignored.
+Each incoming message is parsed for a prefix (e.g. `insight:`, `friction:`, `task:`, `note:`, `checkin` — canonical list in `ops/tags.py`) and mapped to a tag; un-prefixed messages go through the hybrid classifier (`OPS_CLASSIFIER`, default `hybrid`). Entries land in SQLite plus the day's JSONL file. IMPORTANT: entries are append-only — never UPDATE/DELETE an `entries` row or rewrite a JSONL line (`sync_jsonl_to_db()` replays JSONL on startup, so DB-only edits resurrect). To change an entry, append a correction or retraction (`Logs.correct_entry` / `Logs.retract_entry`); readers use the `entries_effective` view, which applies them. The log directory is gitignored.
 
 The code is organized into layers, kept deliberately small:
 

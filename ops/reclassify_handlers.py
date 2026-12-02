@@ -13,11 +13,11 @@ with the top guess pre-marked, so confirming is also a single tap.
 
 Every tap appends an append-only row to `label_events` — a correction
 (`reclassify`) or a validated-correct label (`confirm`), both training data for
-the weekly retrain loop. The original entry row keeps its history there
-(`from_label`), but `entries.tag` IS updated to the corrected value: every
-reader in the app (habit streaks, digests, the KNN reference set) keys off
-`entries.tag`, and leaving it stale would defeat the correction. The JSONL
-line of the original entry is never touched.
+the weekly retrain loop. A correction (new tag, or edited text) is also appended
+to `entry_events`, the same record Claude's `record_correction` writes. The
+entries row and its JSONL line are never changed: every reader (habit streaks,
+digests, the KNN reference set) reads the `entries_effective` view, which
+applies the correction.
 
 Callback data: `rc:<action>:<entry_id>[:<label>]`. Entry ids are SQLite integer
 rowids, so even a 12-digit id with the longest tag stays ~35 bytes — comfortably
@@ -120,18 +120,18 @@ class ReclassifyHandlers:
     # --- The correction/confirmation writes ---
 
     def apply_reclassify(self, entry_id: int, to_label: str) -> str | None:
-        """Record the correction and update the live tag. Returns the old label,
-        or None if the entry no longer exists."""
+        """Record the correction (label_events for training, entry_events for
+        readers). Returns the old label, or None if the entry no longer exists."""
         entry = self.logs.db.entry_by_id(entry_id)
         if entry is None:
             return None
         from_label = entry["tag"]
         self.logs.log_label_event(entry_id, "reclassify", from_label, to_label)
-        self.logs.db.update_entry_tag(entry_id, to_label)
-        # Keep the recovery log consistent: sync_jsonl_to_db dedups by (ts, tag),
-        # so the JSONL line must carry the corrected tag too (see rewrite_jsonl_entry).
-        self.logs.rewrite_jsonl_entry(entry["ts"], entry["content"], new_tag=to_label)
-        self._invalidate_classifier()
+        if to_label != from_label:
+            self.logs.correct_entry(
+                entry_id, {"tag": to_label}, f"reclassified #{from_label} → #{to_label}"
+            )
+            self._invalidate_classifier()
         return from_label
 
     def apply_confirm(self, entry_id: int, label: str) -> None:
@@ -141,7 +141,7 @@ class ReclassifyHandlers:
 
     @staticmethod
     def _invalidate_classifier() -> None:
-        # The KNN reference set reads entries.tag, so a correction stales the
+        # The KNN reference set reads the corrected tags, so a correction stales the
         # cached singleton. Import lazily: classifier pulls in numpy/openai.
         try:
             from classifier import reset_singleton
@@ -297,10 +297,10 @@ class ReclassifyHandlers:
         if entry is None or not new_content:
             await update.message.reply_text("⚠️ Couldn't update that entry.")
             return True
-        self.logs.db.update_entry_content(entry_id, new_content)
-        self.logs.rewrite_jsonl_entry(
-            entry["ts"], entry["content"], new_content=new_content
-        )
+        if new_content != entry["content"]:
+            self.logs.correct_entry(
+                entry_id, {"content": new_content}, "edited in Telegram"
+            )
         await update.message.reply_text(
             f"✏️ Updated <b>#{html.escape(entry['tag'])}</b>: {html.escape(new_content)}",
             parse_mode="HTML",

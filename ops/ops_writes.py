@@ -126,7 +126,7 @@ class OpsWrites:
         return f"{SOURCE}:{kind}:{key}"
 
     def _effective_entry(self, entry_id: int) -> dict | None:
-        row = self.db.entry_by_id(entry_id)
+        row = self.db.raw_entry_by_id(entry_id)
         if row is None:
             return None
         eff = self.db.effective_entries([row])
@@ -270,16 +270,10 @@ class OpsWrites:
                 raise WriteError(f"Entry {entry_id} already has those values.")
             op = "correct"
 
-        self.logs.append_event(
-            "entry_event",
-            {
-                "ref_entry_id": entry_id,
-                "op": op,
-                "fields": json.dumps(fields, ensure_ascii=False),
-                "reason": reason,
-                "source": SOURCE,
-            },
-        )
+        if op == "retract":
+            self.logs.retract_entry(entry_id, reason, source=SOURCE)
+        else:
+            self.logs.correct_entry(entry_id, fields, reason, source=SOURCE)
         # A tag change is also classifier training data, like a Reclassify tap.
         if "tag" in fields and fields["tag"] != current.get("tag"):
             self.logs.log_label_event(
