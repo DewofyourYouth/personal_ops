@@ -140,7 +140,7 @@ def test_uncurateable_labels_and_deleted_entries_are_skipped(logs):
     handlers.apply_reclassify(to_log, "log")  # KNN never emits log
     gone = logs.write("insight", "meal variant deleted later")
     handlers.apply_reclassify(gone, "food")
-    logs.db.delete_entry(gone)
+    logs.retract_entry(gone, "test", source="telegram")
 
     examples, _ = retrain.build_training_examples(logs.db, 0)
     assert examples == []

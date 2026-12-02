@@ -469,15 +469,6 @@ class Database:
         """Run a read and return all rows."""
         return self._conn().execute(sql, params).fetchall()
 
-    def delete_entry(self, entry_id: int) -> None:
-        self.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
-
-    def update_entry_tag(self, entry_id: int, tag: str) -> None:
-        self.execute("UPDATE entries SET tag = ? WHERE id = ?", (tag, entry_id))
-
-    def update_entry_content(self, entry_id: int, content: str) -> None:
-        self.execute("UPDATE entries SET content = ? WHERE id = ?", (content, entry_id))
-
     @property
     def _entries(self) -> str:
         """The relation entry readers select from: the `entries_effective` view

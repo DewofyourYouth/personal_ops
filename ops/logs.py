@@ -296,48 +296,6 @@ class Logs:
             },
         )
 
-    def rewrite_jsonl_entry(
-        self,
-        ts: str,
-        content: str,
-        *,
-        new_tag: str | None = None,
-        new_content: str | None = None,
-    ) -> bool:
-        """Rewrite the JSONL line matching (ts, content) with a new tag/content.
-
-        Same convention as backfill_tags: sync_jsonl_to_db dedups replay by
-        (ts, tag), so retagging/rewriting the DB row alone would make the next
-        startup sync RE-INSERT the stale line as a duplicate. The append-only
-        audit trail for corrections lives in label_events, not here.
-        Returns True if a line was changed.
-        """
-        fp = self._jsonl_path(date.fromisoformat(ts[:10]))
-        if not fp.exists():
-            return False
-        lines = fp.read_text().splitlines()
-        out, changed = [], False
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except Exception:
-                out.append(line)
-                continue
-            if not changed and obj.get("ts") == ts and obj.get("content") == content:
-                changed = True
-                if new_tag is not None:
-                    obj["tag"] = new_tag
-                if new_content is not None:
-                    obj["content"] = new_content
-                out.append(json.dumps(obj, ensure_ascii=False))
-            else:
-                out.append(line)
-        if changed:
-            fp.write_text("\n".join(out) + "\n")
-        return changed
-
     def sync_jsonl_to_db(self) -> int:
         """Replay JSONL entries that never made it into SQLite (e.g. a write
         dropped by a transient DB lock). JSONL is written first, so it is the
