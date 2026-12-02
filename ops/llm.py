@@ -166,9 +166,11 @@ def transcribe_with_language_detection(file_path: str) -> dict:
 
     Returns a dict with keys: text, detected_language, was_second_pass.
     """
+    import latency
+
     client = openai.OpenAI()
 
-    with open(file_path, "rb") as audio:
+    with open(file_path, "rb") as audio, latency.stage("transcribe.whisper_first"):
         first = client.audio.transcriptions.create(
             model="whisper-1",
             file=audio,
@@ -200,7 +202,8 @@ def transcribe_with_language_detection(file_path: str) -> dict:
         if lang_code == "ar":
             # Speechmatics uses a dialect-aware Arabic model that doesn't normalize
             # to MSA — unlike Whisper which converges to MSA regardless of prompting.
-            sm_text = _transcribe_arabic_speechmatics(file_path)
+            with latency.stage("transcribe.speechmatics"):
+                sm_text = _transcribe_arabic_speechmatics(file_path)
             if sm_text:
                 logger.info("Speechmatics Arabic transcript: %r", sm_text[:120])
                 text = sm_text
@@ -209,7 +212,10 @@ def transcribe_with_language_detection(file_path: str) -> dict:
                 # Fall back to Whisper second pass if Speechmatics is unavailable.
                 logger.info("Falling back to Whisper second pass for Arabic")
                 prompt = build_transcription_prompt(lang_code)
-                with open(file_path, "rb") as audio:
+                with (
+                    open(file_path, "rb") as audio,
+                    latency.stage("transcribe.whisper_second"),
+                ):
                     second = client.audio.transcriptions.create(
                         model="whisper-1",
                         file=audio,
@@ -224,7 +230,10 @@ def transcribe_with_language_detection(file_path: str) -> dict:
             logger.info(
                 "Transcription second pass: lang=%s, prompt=%r", lang_code, prompt[:60]
             )
-            with open(file_path, "rb") as audio:
+            with (
+                open(file_path, "rb") as audio,
+                latency.stage("transcribe.whisper_second"),
+            ):
                 second = client.audio.transcriptions.create(
                     model="whisper-1",
                     file=audio,
@@ -235,6 +244,7 @@ def transcribe_with_language_detection(file_path: str) -> dict:
             text = second.text.strip()
             detected_language = lang_code
 
+    latency.note(language=detected_language, second_pass=was_second_pass)
     logger.info(
         "Transcription done: lang=%s, second_pass=%s, text=%r",
         detected_language,

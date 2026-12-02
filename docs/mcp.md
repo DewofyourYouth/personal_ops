@@ -502,3 +502,37 @@ within 2% of the first-half mean (or the metric's `flat_within`), and
   excluded.
 - **Habit metrics use the local habit log**, which depends on the Habitify
   sync having run; `get_state` alone also asks Habitify live.
+
+## Phase 5: Telegram capture fixes
+
+Phase 5 lands in three parts: 5a measures latency, 5b adds the confidence gate
+and daily review, and 5c adds multi-item splitting, thread state and
+id-based corrections.
+
+### Already true before Phase 5
+
+- **Voice notes are logged without an OK/Edit tap.** The transcript is echoed
+  so a mis-hearing is visible, then logged; corrections come after.
+- **Food keeps its confirm step** (decision: keep `food_confirm` for now),
+  except when every item matches a saved default.
+
+### 5a: where the time goes
+
+Transcription is OpenAI's hosted `whisper-1`: one pass, plus a second one for
+Hebrew, or Speechmatics for Arabic. There is no WhisperX alignment pass to
+remove, so the first step is measuring.
+
+- **`ops/latency.py`.** A handler opens a trace; slow steps run inside
+  `latency.stage("name")`; `finish()` writes one row per stage plus `total` to
+  `latency_samples`. The trace lives in a ContextVar, so stages inside
+  `transcribe_with_language_detection` (run via `asyncio.to_thread`, which
+  copies the context) land in the right trace without plumbing. Measuring never
+  raises into the message it measures.
+- **Stages.** Voice: `download.get_file`, `download`,
+  `transcribe.whisper_first`, `transcribe.speechmatics` or
+  `transcribe.whisper_second`, `affect`, `echo`, `classify`, `write`, `total`.
+  Text: `classify`, `write`, `total`. Each trace also notes the audio length,
+  the detected language and whether a second pass ran.
+- **`/latency [days]`** in Telegram: median, p90 and max per stage, slowest
+  first. After a week of real use, the slowest stage is what gets fixed, with
+  before/after numbers from the same command.
