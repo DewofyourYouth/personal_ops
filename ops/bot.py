@@ -36,6 +36,7 @@ from media import send_startup_animation
 from planner import Planner
 from plugins import build_plugins, collect_jobs
 from reclassify_handlers import ReclassifyHandlers
+from review_handlers import ReviewHandlers
 from reminder_handlers import ReminderHandlers
 from reminders import Reminders
 from shabbat import Shabbat
@@ -139,6 +140,7 @@ reminders_feature: "ReminderHandlers" = None  # type: ignore[assignment]
 weekly_goals_feature: "WeeklyGoalsHandlers" = None  # type: ignore[assignment]
 hypothesis_feature: "HypothesisHandlers" = None  # type: ignore[assignment]
 reclassify_feature: "ReclassifyHandlers" = None  # type: ignore[assignment]
+review_feature: "ReviewHandlers" = None  # type: ignore[assignment]
 status_feature: "StatusHandlers" = None  # type: ignore[assignment]
 plugins: list = []  # built in main(); _post_init reads their scheduled jobs
 
@@ -336,6 +338,15 @@ async def due_tasks():
     if shabbat_.quiet_now():
         return
     await agenda_feature.deliver_due(ALLOWED_USER)
+
+
+async def review_batch():
+    """Every evening: one message with the day's unsure classifications to
+    confirm or correct (silent when there are none). Quiet on Shabbat; the
+    items roll over to the next evening."""
+    if shabbat_.quiet_now():
+        return
+    await review_feature.send_review(ALLOWED_USER)
 
 
 async def friday_candle_notification():
@@ -1165,6 +1176,7 @@ async def _post_init(application):
         {
             "morning_plan": morning_plan,
             "due_tasks": due_tasks,
+            "review_batch": review_batch,
             "remind_upcoming": remind_upcoming,
             "check_reminders": check_reminders,
             "check_hypotheses": check_hypotheses,
@@ -1306,6 +1318,11 @@ def main():
         app.bot, logs, ALLOWED_USER, config.reclassify_confidence_threshold
     )
     reclassify_feature.register(app)
+
+    # Evening batch of unsure classifications (Phase 5b confidence gate).
+    global review_feature
+    review_feature = ReviewHandlers(app.bot, logs, reclassify_feature, ALLOWED_USER)
+    review_feature.register(app)
 
     # Central inbound-message router: owns process_text + the candle/reminder-time/
     # voice flows. It commits user-added agenda items through the agenda feature.

@@ -775,7 +775,7 @@ class TextRouter:
         # tags for the LLM and to dispatch LLM-classified messages to plugin handlers.
         self.plugins: list = []
         # Set by bot.py — the reclassify feature, which owns the Edit/Reclassify
-        # buttons attached to every classified message and the low-confidence picker.
+        # buttons attached to every classified message (unsure tags wait for the evening review).
         self.reclassify: Any = None
         # Conversation state owned here (single-user bot, in-memory is fine).
         self._awaiting_time: dict = {}  # chat_id -> partial reminder dict waiting for a time reply
@@ -1525,7 +1525,7 @@ class TextRouter:
         """Embedding-KNN first; the LLM is only consulted as a tie-break when the
         vote is weak. Agreement upgrades a weak vote to confident (no picker);
         disagreement defers to the LLM's tag but keeps the low confidence so the
-        reclassify picker fires. If the embedding path fails entirely (no OpenAI
+        entry goes to the evening review. If the embedding path fails entirely (no OpenAI
         key, empty reference set), the LLM alone answers with no confidence —
         the same behavior as the old default."""
         threshold = self.reclassify.confidence_threshold if self.reclassify else 0.55
@@ -2145,9 +2145,16 @@ class TextRouter:
                 return
         else:
             # A confident #task with a date phrase ("tomorrow", "on Sunday") is
-            # scheduled now; an unsure one waits until the picker confirms it as a
+            # scheduled now; an unsure one waits until the review confirms it as a
             # task (ReclassifyHandlers), so a mislabel doesn't land on the agenda.
             due = None
+            if self._is_low_confidence(confidence):
+                # Confidence gate: log the best guess now, check it in the
+                # evening review batch (ReviewHandlers) instead of a picker tap.
+                extra = {
+                    **(extra or {}),
+                    "review": {"guess": tag, "confidence": round(confidence or 0, 2)},
+                }
             if tag == "task" and not self._is_low_confidence(confidence):
                 due = self.task_due.schedule(content)
                 if due:
@@ -2171,7 +2178,7 @@ class TextRouter:
             )
         elif tag == "checkin":
             # Mood/energy rows stay on top; the Edit/Reclassify row (or the
-            # low-confidence picker) rides along underneath.
+            # unsure note) rides along underneath.
             mood_rows = inline_keyboard_rows(_mood_energy_keyboard())
             keyboard = self._entry_keyboard(entry_id, tag, confidence, extra)
             rc_rows = inline_keyboard_rows(keyboard)
@@ -2207,7 +2214,7 @@ class TextRouter:
         else:
             if self._is_low_confidence(confidence):
                 await reply(
-                    f"Logged #{tag} ✓ — not sure about that tag. Right one?",
+                    f"Logged #{tag} ✓ (unsure, it's in tonight's review)",
                     reply_markup=self._entry_keyboard(entry_id, tag, confidence, extra),
                 )
             else:
@@ -2233,19 +2240,15 @@ class TextRouter:
         extra: dict | None = None,
     ) -> InlineKeyboardMarkup | None:
         """Per-entry action buttons for a just-logged message: the collapsed
-        Edit/Reclassify pair normally, or the full category picker immediately
-        (top guess pre-marked) when the classifier's confidence is low. Voice
+        Edit/Reclassify pair. An unsure tag no longer opens the picker here; it
+        waits for the evening review batch (ReviewHandlers). Voice
         notes (extra carries affect_features) also get the optional 1-5
         self-mood-rating row — the ground truth for the local affect proxy.
         Skipped for checkins: the mood/energy row already captures a 1-5
         self-reported mood, so the rating row would be duplicate signal."""
         if self.reclassify is None or entry_id is None:
             return None
-        from reclassify_handlers import (
-            entry_actions_keyboard,
-            mood_rating_row,
-            picker_keyboard,
-        )
+        from reclassify_handlers import entry_actions_keyboard, mood_rating_row
 
         extra_rows = (
             [mood_rating_row(entry_id)]
@@ -2260,8 +2263,6 @@ class TextRouter:
                     if not b.callback_data.startswith("route:agenda:")
                 ]
             extra_rows = [routing_row] + extra_rows
-        if self._is_low_confidence(confidence):
-            return picker_keyboard(entry_id, tag, extra_rows=extra_rows)
         return entry_actions_keyboard(entry_id, extra_rows=extra_rows)
 
     @staticmethod

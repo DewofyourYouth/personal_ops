@@ -536,3 +536,23 @@ remove, so the first step is measuring.
 - **`/latency [days]`** in Telegram: median, p90 and max per stage, slowest
   first. After a week of real use, the slowest stage is what gets fixed, with
   before/after numbers from the same command.
+
+### 5b: confidence gate and the evening review
+
+- **Confident classification:** logged, one-line reply, done.
+- **Unsure classification** (the classifier's vote below
+  `reclassify_confidence_threshold`): also logged straight away, with its best
+  guess, and the reply says "(unsure, it's in tonight's review)". No category
+  picker opens in the chat. The entry's `extra.review` records the guess and
+  the confidence.
+- **The review batch** (`ops/review_handlers.py`, job `review_batch`, 21:00,
+  quiet on Shabbat) sends one numbered message: ✅ confirms an item's guess
+  (a `confirm` label_event, the same training data a picker tap gives), 🏷
+  sends that entry's picker, ✅ All confirms every item in the message. The
+  message shrinks as items are done. Nothing pending → no message.
+- **Pending** means an unsure entry with no label_event yet. A Reclassify tap
+  in the chat or a tag correction from Claude also counts, so nothing is asked
+  twice; retracted entries drop out; a missed evening rolls over (up to 20
+  items per message).
+- **An unsure #task** isn't put on the agenda or queue from a guess. Its due
+  date is scheduled when the review (or a picker tap) confirms it as a task.
