@@ -690,3 +690,26 @@ Data flow: Telegram text or button, or an MCP tool call → `TaskWriter` →
 `record` → one `task_event` line in the day's JSONL, then the SQLite row →
 `TaskStore` folds the events → the agenda, `list_tasks` and the review all
 read that fold.
+
+## Tasks rebuild: blocked / waiting-on (commit 3)
+
+Two more ops: `block {waiting_on, nudge_after}` and `unblock {note}`.
+
+- A blocked task stays `open` but `on_agenda` skips it: it isn't actionable,
+  so it shouldn't sit on the agenda looking late. `/waiting` lists blocked
+  tasks; `list_tasks` shows `blocked: {waiting_on, since, nudge_after}`.
+- A nudge goes out at 09:00 (quiet on Shabbat) for every blocked task whose
+  `nudge_after` has come (default: 3 days after blocking), with 🔓 Unblock
+  and ⏰ +3d buttons. ⏰ re-blocks with the same `waiting_on` and a new date;
+  `since` keeps the first block date.
+- `unblock` sets the due date to that day and `priority`, so the task is
+  first on today's agenda. Priority clears on a status change or a defer.
+- Marking a blocked task done/dropped/etc. clears the block.
+
+MCP: `block_task(task_id, waiting_on, nudge_after=None)`,
+`unblock_task(task_id, note="")`. Telegram: `waiting N on <who/what>` (N from
+/agenda), `/waiting`, and the nudge buttons.
+
+Data flow: block → task_event → fold sets `waiting_on` → `on_agenda` false,
+`nudges_due(today)` true from `nudge_after` → 09:00 job
+`TaskHandlers.nudge_blocked` → button → `TaskWriter.unblock` / `snooze_nudge`.
