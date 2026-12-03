@@ -20,7 +20,7 @@ def _today() -> date:
     return datetime.now(current_tz()).date()
 
 
-# Mirrors the format written by text_router._food_log_content, e.g.
+# Mirrors the format written by food_format.food_log_content, e.g.
 # "lasagna — ~480 kcal, 24g protein, 21g fat, 47g carbs"
 _FOOD_MACRO_RE = re.compile(
     r"~?\s*([\d.]+)\s*kcal,\s*([\d.]+)\s*g\s*protein,\s*"

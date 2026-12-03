@@ -335,6 +335,7 @@ def test_write_tools_registered_with_errors_readable(logs, writes):
         "record_correction",
         "add_task",
         "set_task_status",
+        "log_food",
         "commit_plan",
         "record_override",
     }

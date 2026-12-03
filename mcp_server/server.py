@@ -376,8 +376,9 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
 
         Args:
             tag: one of insight, hypothesis, note, task, friction, win, backlog,
-                checkin, log, food, time, injection, skip, directive, discrete.
-                Not "habit": Habitify owns habits. Use "directive" only when the
+                checkin, log, time, injection, skip, directive, discrete.
+                Not "food": use log_food, with a macro estimate. Not "habit":
+                Habitify owns habits. Use "directive" only when the
                 user explicitly states a rule or policy for themselves.
             content: the entry text (up to 4000 characters).
             date: "today" (default), "yesterday" or YYYY-MM-DD, up to 30 days
@@ -388,8 +389,7 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
 
         A "task" entry dated today whose text names a day ("tomorrow", "on
         Sunday", "in 3 days", YYYY-MM-DD) is also scheduled. For tasks, prefer
-        add_task. A "food" entry logged here has no macro estimate, so it is not
-        counted in food totals.
+        add_task.
 
         Returns the stored entry (with its id) and `duplicate`.
         """
@@ -430,6 +430,41 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
             tag=tag,
             content=content,
             retract=retract,
+        )
+
+    @server.tool(annotations=_WRITE)
+    def log_food(
+        description: str,
+        items: list[dict[str, Any]],
+        date: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Log something the user ate, WITH your macro estimate. Always use
+        this for food (log_entry refuses tag "food").
+
+        Estimate each item yourself from the description (typical portions if
+        unstated; ask only if the amount is truly unclear) and tell the user
+        the total you logged. Foods the user has saved defaults for are
+        matched by exact name and use the saved numbers instead.
+
+        Args:
+            description: what was eaten, in the user's words ("shakshuka and
+                two slices of bread").
+            items: one dict per item: name, portion ("2 eggs", "1 slice"),
+                kcal, protein_g, fat_g, carbs_g (numbers), optional servings
+                (multiplier, default 1).
+            date: "today" (default), "yesterday" or YYYY-MM-DD, up to 30 days back.
+            idempotency_key: as in log_entry.
+
+        Returns the entry, the totals and an `assumptions` block (including
+        which items came from saved defaults).
+        """
+        return _call(
+            writes.log_food,
+            description,
+            items,
+            day=date,
+            idempotency_key=idempotency_key,
         )
 
     @server.tool(annotations=_WRITE)
