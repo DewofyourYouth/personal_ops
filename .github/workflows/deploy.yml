@@ -11,6 +11,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Match prod (docker-compose sets TZ). The code mixes date.today() (system
+    # tz) with current_tz(); on UTC runners that disagrees 00:00-02:00 Israel
+    # time and ~9 date tests fail (seen 2026-12-04 00:42).
+    env:
+      TZ: Asia/Jerusalem
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -93,7 +93,9 @@ def create_app(
             else datetime.now(current_tz())
         )
         ts = when.isoformat(timespec="seconds")
-        duplicate = log_store.db.metric_exists(ts, metric.key, metric.source)
+        duplicate = log_store.db.metric_exists(
+            ts, metric.key, metric.value, metric.source
+        )
         if not duplicate:
             try:
                 log_store.write_metric(
