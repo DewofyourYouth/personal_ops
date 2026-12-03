@@ -437,7 +437,14 @@ class OpsWrites:
                 )
         record = self.logs.append_event(
             "task_event",
-            {"task_ref": task_id, "status": status, "note": note, "source": SOURCE},
+            {
+                "task_ref": task_id,
+                "status": status,
+                "note": note,
+                "source": SOURCE,
+                "op": "status",
+                "fields": "{}",
+            },
         )
         return {"task_id": task_id, "status": status, "event_id": record["id"]}
 

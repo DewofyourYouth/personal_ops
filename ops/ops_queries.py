@@ -40,6 +40,7 @@ from domains import (
 from habit_tracker import _matches, compute_streak, load_habit_logs_from_db
 from location import current_tz
 from logs import food_totals
+from tasks import TASK_STATUSES, TaskStore, match_agenda
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,6 @@ HABITIFY_TIMEOUT_S = 6.0
 # counted in get_state but not listed unless asked for, or they drown everything.
 NOISE_TAGS = frozenset({"habit_missed"})
 
-TASK_STATUSES = ("open", "done", "missed", "someday")
 
 MAX_EXCLUDED_DAYS = 1825
 LAY_OF_THE_LAND_MAX_DAYS = 365
@@ -631,27 +631,22 @@ class OpsQueries:
         start = end - timedelta(days=days - 1)
 
         items: list[dict[str, Any]] = []
-        statuses = self._task_statuses()
-        for r in self._entries_where("tag = 'task'", (), {"task"}):
-            if not start.isoformat() <= r["date"] <= end.isoformat():
-                continue
-            ref = f"entry:{r['id']}"
-            item = {
-                "id": ref,
-                "kind": "task_entry",
-                "date": r["date"],
-                "text": r["content"],
-                "status": statuses.get(ref, "open"),
-            }
-            extra = r.get("extra") or ""
-            if extra:
-                try:
-                    if due := json.loads(extra).get("due"):
-                        item["due"] = due
-                except (ValueError, AttributeError):
-                    pass
-            items.append(item)
-        items.extend(self._agenda_items(start, end))
+        all_tasks = TaskStore(self.db).all()
+        lo, hi = start.isoformat(), end.isoformat()
+        tasks = {t.id: t for t in all_tasks if lo <= t.created <= hi}
+        agenda = self._agenda_items(start, end)
+        # An agenda item copied from a #task is the same task: list it once,
+        # and let the agenda tick stand in for a status the task never got.
+        merged = 0
+        for item_id, task in match_agenda(all_tasks, agenda).items():
+            item = next(i for i in agenda if i["id"] == item_id)
+            agenda.remove(item)
+            merged += 1
+            if task.status_from == "default" and item["status"] != "open":
+                task.status = item["status"]
+                task.status_from = "agenda tick"
+        items.extend(t.as_dict() for t in tasks.values())
+        items.extend(agenda)
         if scope == "all":
             for b in self._backlog_items():
                 items.append(b)
@@ -670,25 +665,18 @@ class OpsQueries:
                 "status_filter": status,
                 "excluded": ["weekly goals"]
                 + (["backlog (pass scope='all')"] if scope == "tasks" else []),
+                "task_status": (
+                    "a #task entry's status is its latest status event; with "
+                    "none, a done/missed tick on the agenda copy of it "
+                    "(status_from='agenda tick'); otherwise 'open'"
+                ),
+                "agenda_copies_merged": merged,
                 "caveats": [
-                    "A #task entry's status is its latest set_task_status event; "
-                    "with none it is 'open'. Ticking an agenda item in Telegram "
-                    "does not change the matching #task entry.",
-                    "A #task entry routed to the agenda can appear twice: once as "
-                    "a task_entry and once as an agenda_item.",
+                    "Agenda items are matched to the #task they came from by "
+                    "text (date phrase removed); an agenda item with no "
+                    "matching #task is listed as its own agenda_item.",
                 ],
             },
-        }
-
-    def _task_statuses(self) -> dict[str, str]:
-        """task_ref → latest status from task_events."""
-        if not self.db._has_table("task_events"):
-            return {}
-        return {
-            r["task_ref"]: r["status"]
-            for r in self.db.query(
-                "SELECT task_ref, status FROM task_events ORDER BY id"
-            )
         }
 
     def _agenda_items(self, start: date, end: date) -> list[dict[str, Any]]:

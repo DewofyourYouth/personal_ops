@@ -8,7 +8,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from db import EVENT_TABLES, Database
+from db import EVENT_DEFAULTS, EVENT_TABLES, Database
 from location import current_tz
 
 
@@ -336,6 +336,7 @@ class Logs:
                     if not uid or uid in have_events[tag]:
                         continue
                     _, cols = EVENT_TABLES[tag]
+                    e = EVENT_DEFAULTS.get(tag, {}) | e
                     if all(c in e for c in cols):
                         self.db.insert_event(tag, e)
                         have_events[tag].add(uid)
