@@ -764,3 +764,36 @@ starting "next …:" that names no project goes through as a normal message.
 Data flow: project events + the task fold → `ProjectStore.all()` →
 `list_projects`, `/projects`, and (commit 6) the weekly review's "stalled
 projects" section.
+
+## Tasks rebuild: inbox and weekly review (commit 6)
+
+**Inbox** (`ops/inbox.py`). Capture is separate from deciding. `inbox:
+<anything>` in Telegram (or MCP `capture`) writes an #inbox entry: the new
+`inbox` tag is prefix-only, never inferred, so the classifier is unchanged.
+Nothing is scheduled or classified. Triage decides, as an entry event, so
+the item leaves the inbox on its own:
+
+| disposition | what's written |
+|---|---|
+| task | tag correction → task; due from `due`, else from the text |
+| someday | task, then a `someday` status |
+| note | tag correction → note |
+| project | task, set as that project's next action |
+| drop | a retraction with the reason (the row and JSONL line stay) |
+
+**Weekly review** (`ops/weekly_review.py`, read-only). One pass over the
+task and project folds, the inbox and the legacy backlog:
+- *wins*: done this week (and how many closed with a next step);
+- *let go*: dropped (with reasons) and missed;
+- *needs a decision*: inbox, overdue, pushed 2+ times, undated (oldest
+  first), stalled projects;
+- *waiting*, *projects moving*, someday count, old backlog items.
+
+Each decision is an ordinary write (`dispositions` names the tool), so the
+review adds no new state. Old agenda-file suggestions aren't included: they
+are history, not tasks.
+
+MCP: `get_weekly_review`, `list_inbox`, `capture`, `triage_inbox`.
+Telegram: `/inbox` (one item at a time: Task / Someday / Note / Drop),
+`/review`, and a Sunday 08:30 job sending the summary plus the overdue and
+undated tasks, 8 at a time, with 📅 Today / 💤 Someday / 🗑 Drop.

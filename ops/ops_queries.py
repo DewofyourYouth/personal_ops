@@ -40,6 +40,8 @@ from domains import (
 from habit_tracker import _matches, compute_streak, load_habit_logs_from_db
 from location import current_tz
 from logs import food_totals
+import weekly_review
+from inbox import inbox_items
 from projects import ProjectStore
 from tasks import TASK_STATUSES, TaskStore, match_agenda
 
@@ -609,6 +611,24 @@ class OpsQueries:
                 ),
                 "adherence_rate": "kept / (kept + broken); no_data and excluded periods don't count",
                 "excluded_dates": excluded_list,
+            },
+        }
+
+    # --- weekly review / inbox (tasks plan, commit 6) ---
+
+    def get_weekly_review(self) -> dict[str, Any]:
+        review = weekly_review.build(self.db, self.log_dir, self.today())
+        review["assumptions"] = {**self._base_assumptions(), **review["assumptions"]}
+        return review
+
+    def list_inbox(self) -> dict[str, Any]:
+        items = inbox_items(self.db)
+        return {
+            "items": items,
+            "assumptions": {
+                **self._base_assumptions(),
+                "inbox": "#inbox entries not yet triaged, oldest first; "
+                "triage_inbox removes an item by correcting or retracting it",
             },
         }
 

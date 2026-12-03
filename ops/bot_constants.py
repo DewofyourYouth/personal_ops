@@ -44,6 +44,8 @@ HELP_SECTIONS = {
 /projects — projects, each with one next action (⚠️ = needs one)
 <code>new project &lt;name&gt; → &lt;first action&gt;</code> — start a project
 <code>next &lt;project&gt;: &lt;action&gt;</code> — set its next action
+<code>inbox: &lt;anything&gt;</code> — capture now, decide later; /inbox to triage
+/review — weekly review (also Sundays 08:30): done, let go, what needs a decision
 <code>add: &lt;text&gt;</code> — add your own item
 <code>edit &lt;N&gt; &lt;new text&gt;</code> — edit an item""",
     ),
@@ -156,6 +158,8 @@ BOT_COMMANDS = [
     ("queue", "Tasks due after today"),
     ("waiting", "Tasks waiting on someone or something"),
     ("projects", "Projects and their one next action"),
+    ("inbox", "Triage captured items"),
+    ("review", "Weekly review (also Sunday 08:30)"),
     # Habits & routines
     ("habits", "Daily habits checklist"),
     ("habitcheck", "On-demand end-of-day habit check"),
