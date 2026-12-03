@@ -29,14 +29,15 @@ from logs import Logs
 from ops_queries import QueryError
 from tags import TAGS
 from task_due import describe_due
-from tasks import TaskDue
+from inbox import Inbox
+from projects import ProjectWriter
+from tasks import TaskDue, TaskError, TaskWriter
 
 SOURCE = "claude"
 
 # Habits are owned by Habitify (a local log would drift from it); everything
 # else in the taxonomy can be written.
 WRITABLE_TAGS = tuple(t.name for t in TAGS if t.name != "habit")
-TASK_STATUSES = ("open", "done", "missed", "someday")
 OVERRIDE_ACTIONS = ("skipped", "deferred", "replaced", "added", "done_differently")
 
 MAX_CONTENT = 4000
@@ -99,6 +100,9 @@ class OpsWrites:
         self.agenda = agenda
         self.task_due = TaskDue(logs)
         self._today = today
+        self.tasks = TaskWriter(logs, today)
+        self.projects = ProjectWriter(logs, today)
+        self.inbox = Inbox(logs, today)
 
     def today(self) -> date:
         return self._today or datetime.now(current_tz()).date()
@@ -464,26 +468,12 @@ class OpsWrites:
 
     # --- set_task_status ---
 
-    def set_task_status(
-        self, task_id: str, status: str, note: str = ""
-    ) -> dict[str, Any]:
-        if status not in TASK_STATUSES:
-            raise WriteError(
-                f"Unknown status {status!r}. Use one of: {', '.join(TASK_STATUSES)}."
-            )
-        note = (note or "").strip()[:500]
+    def _task_id(self, task_id: str) -> str:
+        """Validate the id shape; agenda:/backlog: ids get a specific answer."""
         kind, _, rest = (task_id or "").partition(":")
         match kind:
-            case "entry":
-                if not rest.isdigit():
-                    raise WriteError(
-                        f"Bad task_id {task_id!r}; expected entry:<number>."
-                    )
-                entry = self._effective_entry(int(rest))
-                if entry is None or entry.get("retracted") or entry["tag"] != "task":
-                    raise WriteError(
-                        f"{task_id} is not an open #task entry. Get ids from list_tasks."
-                    )
+            case "entry" if rest.isdigit():
+                return task_id
             case "agenda":
                 raise WriteError(
                     "agenda:… ids are past days' agenda files, kept as history "
@@ -498,18 +488,204 @@ class OpsWrites:
                 raise WriteError(
                     f"Bad task_id {task_id!r}; use an id from list_tasks (entry:N)."
                 )
-        record = self.logs.append_event(
-            "task_event",
-            {
-                "task_ref": task_id,
-                "status": status,
-                "note": note,
-                "source": SOURCE,
-                "op": "status",
-                "fields": "{}",
+
+    def _task_write(
+        self, fn, task_id: str, *args, assumption: str = ""
+    ) -> dict[str, Any]:
+        try:
+            task = fn(self._task_id(task_id), *args, source=SOURCE)
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "task_id": task.id,
+            "task": task.as_dict(),
+            "assumptions": {
+                "append_only": "one task event was added; the task's earlier "
+                "state stays in its history",
+                **({"this_write": assumption} if assumption else {}),
             },
+        }
+
+    def set_task_status(
+        self, task_id: str, status: str, note: str = ""
+    ) -> dict[str, Any]:
+        out = self._task_write(
+            self.tasks.set_status, task_id, status, (note or "").strip()
         )
-        return {"task_id": task_id, "status": status, "event_id": record["id"]}
+        return {**out, "status": out["task"]["status"]}
+
+    def complete_task(
+        self,
+        task_id: str,
+        outcome: str = "",
+        next_step: str = "",
+        next_due: str | None = None,
+    ) -> dict[str, Any]:
+        due = self._date(next_due, "next_due") if next_due else None
+        if due and due < self.today():
+            raise WriteError(f"next_due {due} is in the past.")
+        try:
+            done, nxt = self.tasks.complete(
+                self._task_id(task_id), outcome, next_step, due, source=SOURCE
+            )
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "task_id": done.id,
+            "task": done.as_dict(),
+            "next_task": nxt.as_dict() if nxt else None,
+            "assumptions": {
+                "append_only": "one status event (done, with the outcome as its "
+                "note) and, with a next step, one new #task entry",
+                "next_due": "next_due if given, else a day named in next_step, "
+                "else undated",
+            },
+        }
+
+    def reschedule_task(self, task_id: str, due: str | None) -> dict[str, Any]:
+        due_date = None if due in (None, "", "none") else self._date(due, "due")
+        if due_date and due_date < self.today():
+            raise WriteError(f"due {due_date} is in the past.")
+        return self._task_write(
+            self.tasks.reschedule,
+            task_id,
+            due_date,
+            assumption="a reschedule is not counted as a deferral; "
+            "use defer_task for 'not today'",
+        )
+
+    def defer_task(
+        self, task_id: str, until: str | None = None, reason: str = ""
+    ) -> dict[str, Any]:
+        until_date = self._date(until, "until") if until else None
+        return self._task_write(
+            self.tasks.defer,
+            task_id,
+            until_date,
+            reason or "",
+            assumption="until defaults to tomorrow; every defer adds 1 to "
+            "the task's deferrals count",
+        )
+
+    def drop_task(self, task_id: str, reason: str) -> dict[str, Any]:
+        return self._task_write(self.tasks.drop, task_id, reason)
+
+    def add_task_note(self, task_id: str, text: str) -> dict[str, Any]:
+        return self._task_write(self.tasks.add_note, task_id, text)
+
+    def block_task(
+        self, task_id: str, waiting_on: str, nudge_after: str | None = None
+    ) -> dict[str, Any]:
+        nudge = self._date(nudge_after, "nudge_after") if nudge_after else None
+        return self._task_write(
+            self.tasks.block,
+            task_id,
+            waiting_on,
+            nudge,
+            assumption="a blocked task is off the agenda; Telegram nudges at "
+            "09:00 from nudge_after (default in 3 days) until it's unblocked",
+        )
+
+    def unblock_task(self, task_id: str, note: str = "") -> dict[str, Any]:
+        return self._task_write(
+            self.tasks.unblock,
+            task_id,
+            note or "",
+            assumption="an unblocked task is due today and listed first on the agenda",
+        )
+
+    def link_note(self, task_id: str, note_id: str) -> dict[str, Any]:
+        kind, _, rest = (note_id or "").partition(":")
+        if kind != "entry" or not rest.isdigit():
+            raise WriteError(f"Bad note_id {note_id!r}; expected entry:<number>.")
+        return self._task_write(
+            self.tasks.link_note,
+            task_id,
+            int(rest),
+            assumption="linking the same note twice is a no-op; the note "
+            "shows its current (corrected) text",
+        )
+
+    # --- inbox (tasks plan, commit 6) ---
+
+    def capture(self, text: str) -> dict[str, Any]:
+        try:
+            entry_id = self.inbox.capture(_text(text, "text"), source=SOURCE)
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "entry_id": f"entry:{entry_id}",
+            "assumptions": {
+                "inbox": "captured as #inbox: not classified, not scheduled; "
+                "it waits for triage_inbox or the weekly review"
+            },
+        }
+
+    def triage_inbox(
+        self,
+        entry_id: str,
+        disposition: str,
+        due: str | None = None,
+        reason: str = "",
+        project: str = "",
+    ) -> dict[str, Any]:
+        kind, _, rest = (entry_id or "").partition(":")
+        if kind != "entry" or not rest.isdigit():
+            raise WriteError(f"Bad entry_id {entry_id!r}; expected entry:<number>.")
+        due_date = self._date(due, "due") if due else None
+        try:
+            outcome = self.inbox.triage(
+                int(rest),
+                disposition,
+                due=due_date,
+                reason=reason or "",
+                project=project or "",
+                source=SOURCE,
+            )
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "entry_id": entry_id,
+            "result": outcome,
+            "assumptions": {
+                "append_only": "an entry correction (tag change) or, for drop, "
+                "a retraction; the original stays in the log",
+                "due": "for task/someday/project: `due` if given, else a day "
+                "named in the text, else undated",
+            },
+        }
+
+    # --- projects (tasks plan, commit 5) ---
+
+    def _project_write(self, fn, *args) -> dict[str, Any]:
+        try:
+            p = fn(*args, source=SOURCE)
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "project": p.as_dict(),
+            "assumptions": {
+                "append_only": "project events are added, never edited",
+                "one_next_action": "setting a next action replaces the "
+                "previous one; finishing it with a next step (complete_task) "
+                "moves the project on by itself",
+            },
+        }
+
+    def create_project(
+        self, name: str, outcome: str, next_action: str
+    ) -> dict[str, Any]:
+        return self._project_write(self.projects.create, name, outcome, next_action)
+
+    def set_next_action(self, project: str, next_action: str) -> dict[str, Any]:
+        return self._project_write(self.projects.set_next_action, project, next_action)
+
+    def set_project_status(
+        self, project: str, status: str, reason: str = ""
+    ) -> dict[str, Any]:
+        return self._project_write(
+            self.projects.set_status, project, status, reason or ""
+        )
 
     # --- guardrails (Phase 4) ---
 

@@ -40,6 +40,9 @@ from domains import (
 from habit_tracker import _matches, compute_streak, load_habit_logs_from_db
 from location import current_tz
 from logs import food_totals
+import weekly_review
+from inbox import inbox_items
+from projects import ProjectStore
 from tasks import TASK_STATUSES, TaskStore, match_agenda
 
 logger = logging.getLogger(__name__)
@@ -611,6 +614,49 @@ class OpsQueries:
             },
         }
 
+    # --- weekly review / inbox (tasks plan, commit 6) ---
+
+    def get_weekly_review(self) -> dict[str, Any]:
+        review = weekly_review.build(self.db, self.log_dir, self.today())
+        review["assumptions"] = {**self._base_assumptions(), **review["assumptions"]}
+        return review
+
+    def list_inbox(self) -> dict[str, Any]:
+        items = inbox_items(self.db)
+        return {
+            "items": items,
+            "assumptions": {
+                **self._base_assumptions(),
+                "inbox": "#inbox entries not yet triaged, oldest first; "
+                "triage_inbox removes an item by correcting or retracting it",
+            },
+        }
+
+    # --- list_projects ---
+
+    def list_projects(self, include_closed: bool = False) -> dict[str, Any]:
+        projects = ProjectStore(self.db).all()
+        if not include_closed:
+            projects = [p for p in projects if p.status in ("active", "someday")]
+        projects.sort(key=lambda p: (not p.stalled, p.status != "active", p.name))
+        return {
+            "projects": [p.as_dict() for p in projects],
+            "assumptions": {
+                **self._base_assumptions(),
+                "order": "stalled first, then active, then someday; by name",
+                "next_action": (
+                    "the last task set as next action, followed along its "
+                    "close-the-loop chain (done → next step) to the end"
+                ),
+                "stalled": (
+                    "active and the next action isn't open (done, dropped, "
+                    "missed, someday, or none): it needs a new next action. "
+                    "A blocked next action counts as waiting, not stalled"
+                ),
+                "excluded": [] if include_closed else ["done and dropped projects"],
+            },
+        }
+
     # --- list_tasks ---
 
     def list_tasks(
@@ -645,7 +691,12 @@ class OpsQueries:
             if task.status_from == "default" and item["status"] != "open":
                 task.status = item["status"]
                 task.status_from = "agenda tick"
-        items.extend(t.as_dict() for t in tasks.values())
+        in_project = ProjectStore(self.db).task_projects()
+        for t in tasks.values():
+            d = t.as_dict()
+            if t.id in in_project:
+                d["project"] = in_project[t.id]
+            items.append(d)
         items.extend(agenda)
         if scope == "all":
             for b in self._backlog_items():

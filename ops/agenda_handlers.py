@@ -19,6 +19,7 @@ from gcal import GCal
 from logs import Logs
 from media import send_sticker
 from planner import Planner, day_type
+from tasks import TaskError, TaskWriter
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 from tg_common import encourage, safe_answer
@@ -43,6 +44,7 @@ class AgendaHandlers:
         self.planner = planner
         self.logs = logs
         self.allowed_user = allowed_user
+        self.tasks = TaskWriter(logs)
         self._pending: dict = {}  # chat_id -> {"items", "selected", ("editing")}
 
     def register(self, app: Application) -> None:
@@ -94,21 +96,23 @@ class AgendaHandlers:
         return "\n".join(lines)
 
     @staticmethod
+    def _item_buttons(n: int, task_id: int) -> list[InlineKeyboardButton]:
+        """Done / Missed / ⏭ not today (defer to tomorrow, counted)."""
+        return [
+            InlineKeyboardButton(f"✅ {n} Done", callback_data=f"ag_done:{task_id}"),
+            InlineKeyboardButton(
+                f"❌ {n} Missed", callback_data=f"ag_missed:{task_id}"
+            ),
+            InlineKeyboardButton(f"⏭ {n}", callback_data=f"ag_defer:{task_id}"),
+        ]
+
+    @staticmethod
     def _agenda_message(open_items: list) -> tuple[str, InlineKeyboardMarkup]:
         lines = ["📋 <b>Open items:</b>\n"]
         rows = []
         for i, item in enumerate(open_items, 1):
             lines.append(f"{i}. {html.escape(item['text'])}")
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"✅ {i} Done", callback_data=f"ag_done:{item['id']}"
-                    ),
-                    InlineKeyboardButton(
-                        f"❌ {i} Missed", callback_data=f"ag_missed:{item['id']}"
-                    ),
-                ]
-            )
+            rows.append(AgendaHandlers._item_buttons(i, item["id"]))
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
     @staticmethod
@@ -165,12 +169,23 @@ class AgendaHandlers:
     ):
         query = update.callback_query
         action, item_id = query.data.split(":")[0], int(query.data.split(":")[1])
-        status = "done" if action == "ag_done" else "missed"
-        if not self.agenda.mark_status(item_id, status):
-            await safe_answer(query, "That list is out of date — send /agenda.")
-            return
-
-        await safe_answer(query, encourage() if status == "done" else "Marked missed.")
+        match action:
+            case "ag_defer":
+                try:
+                    task = self.tasks.defer(item_id, source="telegram")
+                except TaskError:
+                    await safe_answer(query, "That list is out of date — send /agenda.")
+                    return
+                pushed = f" (pushed {task.deferrals}×)" if task.deferrals > 1 else ""
+                await safe_answer(query, f"Moved to tomorrow{pushed}.")
+            case _:
+                status = "done" if action == "ag_done" else "missed"
+                if not self.agenda.mark_status(item_id, status):
+                    await safe_answer(query, "That list is out of date — send /agenda.")
+                    return
+                await safe_answer(
+                    query, encourage() if status == "done" else "Marked missed."
+                )
 
         open_items = self.agenda.get_open()
         if not open_items:
@@ -299,16 +314,7 @@ class AgendaHandlers:
             if item["late"]:
                 late = f" <i>(was due {date.fromisoformat(item['due']):%a %-d %b})</i>"
             lines.append(f"{n}. {html.escape(item['text'])}{late}")
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"✅ {n} Done", callback_data=f"ag_done:{item['id']}"
-                    ),
-                    InlineKeyboardButton(
-                        f"❌ {n} Missed", callback_data=f"ag_missed:{item['id']}"
-                    ),
-                ]
-            )
+            rows.append(self._item_buttons(n, item["id"]))
         await self.bot.send_message(
             chat_id=chat_id,
             text="\n".join(lines),

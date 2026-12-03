@@ -120,6 +120,9 @@ TAGS = [
         prefixes=("directive:", "policy:"),
     ),
     Tag("discrete", "a private entry", prefixes=("discrete:", "private:")),
+    # Opt-in capture: write it down now, decide what it is later (/inbox, the
+    # weekly review). Never inferred, so the classifier is unchanged.
+    Tag("inbox", "an unprocessed capture, to triage later", prefixes=("inbox:",)),
 ]
 
 # prefix → "#tag", matched by the router's rules-first pass.

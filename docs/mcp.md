@@ -659,6 +659,145 @@ Past open agenda items that match no task, and the backlog, are reported but
 not touched. On production (2026-12-03) the only events are 3 statuses taken
 from ticks, plus a report of 152 stale planner items and 1 backlog item.
 
+## Tasks rebuild: reschedule, defer, drop, notes (commit 2)
+
+Four new task-event ops, all appended through `tasks.TaskWriter` (MCP and
+Telegram call the same methods; validation lives there, not in the model):
+
+| op | fields | effect on the task |
+|---|---|---|
+| `reschedule` | `due` (date or null) | new due date, or undated. Not counted |
+| `defer` | `due`, `reason` | "not today": a later due date, and `deferrals += 1` |
+| `status` = `dropped` | reason in `note` (required) | a decision not to do it; kept, with why |
+| `note` | `text` | a note on the task |
+| `link_note` | `entry_id` | attaches an existing #note; shown with its current text |
+
+`list_tasks` returns `deferrals` (when > 0) and `notes` on each task. A task
+that keeps getting deferred is visible as such, which the weekly review
+(commit 6) will use.
+
+MCP tools: `reschedule_task`, `defer_task` (default tomorrow), `drop_task`,
+`add_task_note`, `link_note`. `set_task_status` now accepts `dropped` (with a
+reason) and returns the task. Each result carries an `assumptions` block.
+
+Telegram, by the number in `/agenda`:
+- ⏭ button, `not today N`: defer to tomorrow;
+- `push N to sunday` (any day `parse_due` reads): defer to that day;
+- `drop N <reason>`: asks for a reason if none is given;
+- `note N <text>`: 📝 a note, in your own casing.
+
+Data flow: Telegram text or button, or an MCP tool call → `TaskWriter` →
+`record` → one `task_event` line in the day's JSONL, then the SQLite row →
+`TaskStore` folds the events → the agenda, `list_tasks` and the review all
+read that fold.
+
+## Tasks rebuild: blocked / waiting-on (commit 3)
+
+Two more ops: `block {waiting_on, nudge_after}` and `unblock {note}`.
+
+- A blocked task stays `open` but `on_agenda` skips it: it isn't actionable,
+  so it shouldn't sit on the agenda looking late. `/waiting` lists blocked
+  tasks; `list_tasks` shows `blocked: {waiting_on, since, nudge_after}`.
+- A nudge goes out at 09:00 (quiet on Shabbat) for every blocked task whose
+  `nudge_after` has come (default: 3 days after blocking), with 🔓 Unblock
+  and ⏰ +3d buttons. ⏰ re-blocks with the same `waiting_on` and a new date;
+  `since` keeps the first block date.
+- `unblock` sets the due date to that day and `priority`, so the task is
+  first on today's agenda. Priority clears on a status change or a defer.
+- Marking a blocked task done/dropped/etc. clears the block.
+
+MCP: `block_task(task_id, waiting_on, nudge_after=None)`,
+`unblock_task(task_id, note="")`. Telegram: `waiting N on <who/what>` (N from
+/agenda), `/waiting`, and the nudge buttons.
+
+Data flow: block → task_event → fold sets `waiting_on` → `on_agenda` false,
+`nudges_due(today)` true from `nudge_after` → 09:00 job
+`TaskHandlers.nudge_blocked` → button → `TaskWriter.unblock` / `snooze_nudge`.
+
+## Tasks rebuild: close the loop (commit 4)
+
+Finishing a task can say what came of it and what's next.
+`TaskWriter.complete(task, outcome, next_step, next_due)`:
+1. with a next step, writes a new #task entry with `extra.follows =
+   "entry:N"` and a due date (`next_due`, else a day named in the text, else
+   none);
+2. appends one `status` event: done, the outcome as its `note`, and
+   `fields.next = "entry:M"`.
+
+The fold gives the done task `next_task` and the new one `follows`, so
+`list_tasks` shows the chain both ways and the weekly review can read
+outcomes. No new op: it's a status event with more in it.
+
+MCP: `complete_task(task_id, outcome="", next_step="", next_due=None)`.
+Telegram: `done N: <outcome> → <next step>` (also `->` or `next:`); plain
+`done N` and `done <name>` work as before.
+
+## Tasks rebuild: projects with one next action (commit 5)
+
+A project is an outcome bigger than one task. It lives in a new append-only
+`project_events` table (JSONL first; replayed like the other event tables):
+`create {name, outcome}`, `next_action {task}`, `status {status, reason}`
+(active / someday / done / dropped; dropped needs a reason). Ids are
+`project:<slug of the name>`.
+
+**One next action, derived.** `projects.fold` takes the last task set with
+`next_action` and follows its close-the-loop chain (`Task.next_task`, commit
+4) to the end; that task is the next action. So:
+- finishing the next action with `done N: … → <next step>` (or MCP
+  `complete_task` with `next_step`) moves the project on with no extra write;
+- setting a new next action replaces the old one; there is never a second;
+- an active project whose next action isn't open is **stalled** (needs one).
+  A blocked next action is waiting, not stalled.
+
+`list_tasks` adds `project` to tasks in a project's chain.
+
+MCP: `list_projects(include_closed=False)` (stalled first),
+`create_project(name, outcome, next_action)` (next action required: text
+makes a task, or an open "entry:N"), `set_next_action(project, next_action)`,
+`set_project_status(project, status, reason)`. Projects are found by id,
+exact name, or a unique part of the name.
+
+Telegram: `/projects` (⚠️ stalled, ⏳ waiting, ▶️ next action),
+`new project <name> → <first action>`, `next <project>: <action>`. A message
+starting "next …:" that names no project goes through as a normal message.
+
+Data flow: project events + the task fold → `ProjectStore.all()` →
+`list_projects`, `/projects`, and (commit 6) the weekly review's "stalled
+projects" section.
+
+## Tasks rebuild: inbox and weekly review (commit 6)
+
+**Inbox** (`ops/inbox.py`). Capture is separate from deciding. `inbox:
+<anything>` in Telegram (or MCP `capture`) writes an #inbox entry: the new
+`inbox` tag is prefix-only, never inferred, so the classifier is unchanged.
+Nothing is scheduled or classified. Triage decides, as an entry event, so
+the item leaves the inbox on its own:
+
+| disposition | what's written |
+|---|---|
+| task | tag correction → task; due from `due`, else from the text |
+| someday | task, then a `someday` status |
+| note | tag correction → note |
+| project | task, set as that project's next action |
+| drop | a retraction with the reason (the row and JSONL line stay) |
+
+**Weekly review** (`ops/weekly_review.py`, read-only). One pass over the
+task and project folds, the inbox and the legacy backlog:
+- *wins*: done this week (and how many closed with a next step);
+- *let go*: dropped (with reasons) and missed;
+- *needs a decision*: inbox, overdue, pushed 2+ times, undated (oldest
+  first), stalled projects;
+- *waiting*, *projects moving*, someday count, old backlog items.
+
+Each decision is an ordinary write (`dispositions` names the tool), so the
+review adds no new state. Old agenda-file suggestions aren't included: they
+are history, not tasks.
+
+MCP: `get_weekly_review`, `list_inbox`, `capture`, `triage_inbox`.
+Telegram: `/inbox` (one item at a time: Task / Someday / Note / Drop),
+`/review`, and a Sunday 08:30 job sending the summary plus the overdue and
+undated tasks, 8 at a time, with 📅 Today / 💤 Someday / 🗑 Drop.
+
 ## Food logged through Claude carries macros (`log_food`)
 
 `log_entry(tag="food")` wrote free text with no numbers, so a meal logged

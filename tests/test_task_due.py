@@ -128,7 +128,7 @@ async def test_deliver_due_works_with_generation_disabled(logs):
     assert "was due" in kwargs["text"]  # the overdue one is flagged
     assert "later thing" not in kwargs["text"]
     buttons = [b.text for row in kwargs["reply_markup"].inline_keyboard for b in row]
-    assert buttons == ["✅ 1 Done", "❌ 1 Missed", "✅ 2 Done", "❌ 2 Missed"]
+    assert buttons == ["✅ 1 Done", "❌ 1 Missed", "⏭ 1", "✅ 2 Done", "❌ 2 Missed", "⏭ 2"]
 
 
 @pytest.mark.asyncio

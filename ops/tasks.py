@@ -12,10 +12,24 @@ Ops (the `op` column; `fields` is JSON). Rows written before ops existed have
 op='status' and carry the status in the `status` column.
 
     status      the `status` column: open | done | missed | dropped | someday
-    reschedule  {"due": "YYYY-MM-DD" | null}
+                (dropped needs a reason, kept in `note`). Closing the loop
+                (`TaskWriter.complete`): done, the outcome in `note`, and
+                fields {"next": "entry:M"} when a next-step task was created
+                (that task's entry has extra.follows = "entry:N")
+    reschedule  {"due": "YYYY-MM-DD" | null}   set or clear the due date
+    defer       {"due": "YYYY-MM-DD", "reason": str}   "not today": a later due
+                date that is also counted (Task.deferrals), so a task pushed
+                again and again is visible as such
+    note        {"text": str}            a note written on the task itself
+    link_note   {"entry_id": int}        an existing #note entry attached
+    block       {"waiting_on": str, "nudge_after": "YYYY-MM-DD"}   waiting on
+                someone/something: off the actionable agenda until unblocked;
+                a nudge is sent from nudge_after on. Blocking again updates both
+    unblock     {"note": str}            back on today's agenda, at the top
 
-Later commits add ops here (defer, block, note, …); an op this code doesn't
-know is skipped, so an old reader never misreads a newer log.
+An op this code doesn't know is skipped, so an old reader never misreads a
+newer log. `TaskWriter` validates and writes all of these; MCP and Telegram
+both go through it.
 
 Agenda files (`YYYY-MM-DD-agenda.json`) predate this: a #task with a due date
 was ALSO written there as a separate item, matched only by text. Until those
@@ -31,13 +45,23 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any
 
+from location import current_tz
 from task_due import parse_due
 
 TASK_STATUSES = ("open", "done", "missed", "dropped", "someday")
-KNOWN_OPS = ("status", "reschedule")
+KNOWN_OPS = (
+    "status",
+    "reschedule",
+    "defer",
+    "note",
+    "link_note",
+    "block",
+    "unblock",
+)
+DEFAULT_NUDGE_DAYS = 3
 
 
 @dataclass
@@ -51,6 +75,14 @@ class Task:
     status_note: str = ""
     status_from: str = "default"  # "event", "agenda tick" or "default"
     status_date: str | None = None  # local date of the latest status event
+    deferrals: int = 0  # how many times it was pushed with `defer`
+    notes: list[dict[str, Any]] = field(default_factory=list)  # {ts, text[, entry_id]}
+    waiting_on: str | None = None  # set while blocked
+    blocked_since: str | None = None
+    nudge_after: str | None = None
+    priority: bool = False  # unblocked: first on the agenda
+    follows: str | None = None  # the task this is the next step of
+    next_task: str | None = None  # the next step created when this closed
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -80,7 +112,27 @@ class Task:
             out["status_note"] = self.status_note
         if self.status_from == "agenda tick":
             out["status_from"] = "agenda tick"
+        if self.deferrals:
+            out["deferrals"] = self.deferrals
+        if self.notes:
+            out["notes"] = self.notes
+        if self.waiting_on is not None:
+            out["blocked"] = {
+                "waiting_on": self.waiting_on,
+                "since": self.blocked_since,
+                "nudge_after": self.nudge_after,
+            }
+        if self.priority:
+            out["priority"] = True
+        if self.follows:
+            out["follows"] = self.follows
+        if self.next_task:
+            out["next_task"] = self.next_task
         return out
+
+    @property
+    def blocked(self) -> bool:
+        return self.status == "open" and self.waiting_on is not None
 
 
 def _json(value: str | None) -> dict[str, Any]:
@@ -93,13 +145,15 @@ def _json(value: str | None) -> dict[str, Any]:
 
 def new_task(entry: dict[str, Any]) -> Task:
     """A task as created: the entry's text, date and due date, nothing else."""
-    due = _json(entry.get("extra")).get("due")
+    extra = _json(entry.get("extra"))
+    due, follows = extra.get("due"), extra.get("follows")
     return Task(
         entry_id=entry["id"],
         text=entry["content"],
         created=entry["date"],
         source=entry.get("source") or "telegram",
         due=due if isinstance(due, str) else None,
+        follows=follows if isinstance(follows, str) else None,
     )
 
 
@@ -113,9 +167,34 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
             task.status_note = ev.get("note") or ""
             task.status_from = "event"
             task.status_date = (ev.get("ts") or "")[:10] or None
+            task.next_task = fields.get("next") or task.next_task
+            if task.status != "open":
+                task.waiting_on = task.blocked_since = task.nudge_after = None
+                task.priority = False
         case "reschedule":
             due = fields.get("due")
             task.due = due if isinstance(due, str) else None
+        case "defer":
+            due = fields.get("due")
+            task.due = due if isinstance(due, str) else task.due
+            task.deferrals += 1
+            task.priority = False
+        case "note":
+            task.notes.append({"ts": ev["ts"], "text": fields.get("text", "")})
+        case "link_note":
+            # text filled in by TaskStore, which can read the linked entry
+            task.notes.append(
+                {"ts": ev["ts"], "entry_id": fields.get("entry_id"), "text": ""}
+            )
+        case "block":
+            if task.waiting_on is None:
+                task.blocked_since = ev["ts"][:10]
+            task.waiting_on = fields.get("waiting_on") or ""
+            task.nudge_after = fields.get("nudge_after")
+        case "unblock":
+            task.waiting_on = task.blocked_since = task.nudge_after = None
+            task.priority = True
+            task.due = ev["ts"][:10]  # back on the agenda the day it's unblocked
         case _:
             return
     task.events.append({"op": op, "ts": ev["ts"], **fields})
@@ -196,7 +275,20 @@ class TaskStore:
         return [r for r in self.db.effective_entries(rows) if r["tag"] == "task"]
 
     def all(self) -> list[Task]:
-        return fold(self._entries(), self._events())
+        tasks = fold(self._entries(), self._events())
+        self._fill_linked_notes(tasks)
+        return tasks
+
+    def _fill_linked_notes(self, tasks: list[Task]) -> None:
+        """Give each linked note the linked entry's current (corrected) text."""
+        linked = [n for t in tasks for n in t.notes if n.get("entry_id")]
+        if not linked:
+            return
+        ids = sorted({int(n["entry_id"]) for n in linked})
+        rows = [r for i in ids if (r := self.db.raw_entry_by_id(i)) is not None]
+        text = {e["id"]: e["content"] for e in self.db.effective_entries(rows)}
+        for n in linked:
+            n["text"] = text.get(int(n["entry_id"]), "(note retracted)")
 
     def get(self, task_id: str) -> Task | None:
         return next((t for t in self.all() if t.id == task_id), None)
@@ -205,8 +297,9 @@ class TaskStore:
 def on_agenda(task: Task, day: date, today: date | None = None) -> bool:
     """Whether `task` belongs on `day`'s agenda. Due that day; or still open
     and overdue (shown late until it's resolved: nothing silently drops off);
-    or overdue and resolved that day. Undated and `someday` tasks never are."""
-    if task.due is None or task.status == "someday":
+    or overdue and resolved that day. Undated, `someday` and blocked tasks
+    never are (blocked ones are listed by /waiting and nudged instead)."""
+    if task.due is None or task.status == "someday" or task.blocked:
         return False
     d = day.isoformat()
     if task.due == d:
@@ -241,6 +334,209 @@ def record(
             "op": op,
             "fields": json.dumps(fields or {}, ensure_ascii=False),
         },
+    )
+
+
+class TaskError(ValueError):
+    """A task write that can't be done as asked; the message says why."""
+
+
+class TaskWriter:
+    """The one place task changes are validated and written (MCP and Telegram
+    both call it). Every method appends one task event and returns the task
+    as it is afterwards. `today` pins the date for tests."""
+
+    def __init__(self, logs, today: date | None = None) -> None:
+        self.logs = logs
+        self._today = today
+
+    def today(self) -> date:
+        return self._today or datetime.now(current_tz()).date()
+
+    def get(self, task_id: str | int) -> Task:
+        tid = f"entry:{task_id}" if isinstance(task_id, int) else task_id
+        task = TaskStore(self.logs.db).get(tid)
+        if task is None:
+            raise TaskError(f"{tid} is not a task. Get ids from list_tasks.")
+        return task
+
+    def _open(self, task_id: str | int) -> Task:
+        task = self.get(task_id)
+        if task.status != "open":
+            raise TaskError(f"{task.id} is {task.status}, not open; set it open first.")
+        return task
+
+    def _write(self, task: Task, op: str, source: str, **kw) -> Task:
+        record(self.logs, task.entry_id, op, source=source, **kw)
+        return self.get(task.entry_id)
+
+    def set_status(
+        self, task_id: str | int, status: str, note: str = "", *, source: str
+    ) -> Task:
+        if status not in TASK_STATUSES:
+            raise TaskError(
+                f"Unknown status {status!r}. Use one of: {', '.join(TASK_STATUSES)}."
+            )
+        if status == "dropped":
+            return self.drop(task_id, note, source=source)
+        task = self.get(task_id)
+        return self._write(task, "status", source, status=status, note=note[:500])
+
+    def complete(
+        self,
+        task_id: str | int,
+        outcome: str = "",
+        next_step: str = "",
+        next_due: date | None = None,
+        *,
+        source: str,
+    ) -> tuple[Task, Task | None]:
+        """Close the loop: mark it done with what came of it, and turn the
+        next step (if any) into a new task linked both ways. The next step's
+        due date is `next_due`, else a date named in its text, else none.
+        Returns (the done task, the next task or None)."""
+        task = self.get(task_id)
+        if task.status == "done":
+            raise TaskError(f"{task.id} is already done.")
+        nxt = None
+        fields: dict[str, Any] = {}
+        next_step = (next_step or "").strip()
+        if next_step:
+            due = next_due or parse_due(next_step, self.today())[0]
+            extra: dict[str, Any] = {"follows": task.id}
+            if due:
+                extra["due"] = due.isoformat()
+            next_id = self.logs.write(
+                "task", next_step[:500], extra=extra, source=source
+            )
+            fields["next"] = f"entry:{next_id}"
+        done = self._write(
+            task,
+            "status",
+            source,
+            status="done",
+            note=(outcome or "").strip()[:500],
+            fields=fields,
+        )
+        if fields:
+            nxt = self.get(fields["next"])
+        return done, nxt
+
+    def reschedule(self, task_id: str | int, due: date | None, *, source: str) -> Task:
+        """Set the due date (None = undated). Not counted as a deferral."""
+        task = self._open(task_id)
+        return self._write(
+            task, "reschedule", source, fields={"due": due and due.isoformat()}
+        )
+
+    def defer(
+        self,
+        task_id: str | int,
+        until: date | None = None,
+        reason: str = "",
+        *,
+        source: str,
+    ) -> Task:
+        """ "Not today": move it to `until` (default tomorrow) and count it."""
+        task = self._open(task_id)
+        until = until or self.today() + timedelta(days=1)
+        if until <= self.today():
+            raise TaskError(f"Defer to a later day than today; got {until}.")
+        return self._write(
+            task,
+            "defer",
+            source,
+            fields={"due": until.isoformat(), "reason": reason.strip()[:500]},
+        )
+
+    def drop(self, task_id: str | int, reason: str, *, source: str) -> Task:
+        """Decide not to do it. The reason is required: a drop is a decision,
+        and the weekly review shows why."""
+        reason = (reason or "").strip()
+        if len(reason) < 3:
+            raise TaskError("Dropping needs a reason (a few words: why not do it?).")
+        task = self.get(task_id)
+        if task.status == "dropped":
+            return task
+        return self._write(task, "status", source, status="dropped", note=reason[:500])
+
+    def add_note(self, task_id: str | int, text: str, *, source: str) -> Task:
+        text = (text or "").strip()
+        if not text:
+            raise TaskError("The note is empty.")
+        if len(text) > 4000:
+            raise TaskError(f"The note is {len(text)} characters; the maximum is 4000.")
+        return self._write(self.get(task_id), "note", source, fields={"text": text})
+
+    def link_note(self, task_id: str | int, note_entry_id: int, *, source: str) -> Task:
+        """Attach an existing #note entry. Linking the same note twice is a no-op."""
+        task = self.get(task_id)
+        row = self.logs.db.raw_entry_by_id(note_entry_id)
+        eff = self.logs.db.effective_entries([row]) if row is not None else []
+        if not eff or eff[0]["tag"] != "note":
+            raise TaskError(f"entry:{note_entry_id} is not a #note entry.")
+        if any(n.get("entry_id") == note_entry_id for n in task.notes):
+            return task
+        return self._write(
+            task, "link_note", source, fields={"entry_id": note_entry_id}
+        )
+
+    def block(
+        self,
+        task_id: str | int,
+        waiting_on: str,
+        nudge_after: date | None = None,
+        *,
+        source: str,
+    ) -> Task:
+        """Waiting on someone or something. Off the agenda until unblocked; a
+        nudge goes out from `nudge_after` (default in 3 days)."""
+        waiting_on = (waiting_on or "").strip()
+        if not waiting_on:
+            raise TaskError("Say what it's waiting on (a person or a thing).")
+        task = self._open(task_id)
+        nudge_after = nudge_after or self.today() + timedelta(days=DEFAULT_NUDGE_DAYS)
+        if nudge_after <= self.today():
+            raise TaskError(f"nudge_after must be after today; got {nudge_after}.")
+        return self._write(
+            task,
+            "block",
+            source,
+            fields={
+                "waiting_on": waiting_on[:300],
+                "nudge_after": nudge_after.isoformat(),
+            },
+        )
+
+    def snooze_nudge(
+        self, task_id: str | int, days: int = DEFAULT_NUDGE_DAYS, *, source: str
+    ) -> Task:
+        """Still waiting: ask again in `days` days (re-blocks with the same
+        waiting_on)."""
+        task = self.get(task_id)
+        if not task.blocked:
+            raise TaskError(f"{task.id} isn't blocked.")
+        return self.block(
+            task_id,
+            task.waiting_on or "",
+            self.today() + timedelta(days=days),
+            source=source,
+        )
+
+    def unblock(self, task_id: str | int, note: str = "", *, source: str) -> Task:
+        """No longer waiting: the task goes to the top of today's agenda."""
+        task = self.get(task_id)
+        if not task.blocked:
+            raise TaskError(f"{task.id} isn't blocked.")
+        return self._write(task, "unblock", source, fields={"note": note.strip()[:500]})
+
+
+def nudges_due(tasks: list[Task], today: date) -> list[Task]:
+    """Blocked tasks whose nudge date has come, longest-waiting first."""
+    d = today.isoformat()
+    return sorted(
+        (t for t in tasks if t.blocked and (t.nudge_after or d) <= d),
+        key=lambda t: (t.blocked_since or "", t.entry_id),
     )
 
 

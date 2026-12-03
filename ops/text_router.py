@@ -45,8 +45,9 @@ from media import send_sticker
 from tags import PREFIXES
 from food_format import estimate_total as _estimate_total
 from food_format import food_log_content as _food_log_content
-from task_due import describe_due
-from tasks import TaskDue
+from task_due import describe_due, parse_due
+from projects import ProjectWriter
+from tasks import TaskDue, TaskError, TaskWriter
 from threads import ThreadStore
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
@@ -730,6 +731,16 @@ def _apply_registry_defaults(estimate: dict, food_registry) -> dict:
     return {"items": merged, "total": _estimate_total(merged)}
 
 
+_NEXT_STEP_RE = re.compile(r"\s*(?:→|->|\bnext\s*:)\s*", re.IGNORECASE)
+
+
+def _split_next_step(text: str) -> tuple[str, str]:
+    """ "sent the PDF → follow up Sunday" → ("sent the PDF", "follow up Sunday").
+    The separator is →, -> or "next:"; without one it's all outcome."""
+    outcome, _, next_step = _NEXT_STEP_RE.sub("\x00", text, count=1).partition("\x00")
+    return outcome.strip(), next_step.strip()
+
+
 class TextRouter:
     def __init__(self, bot, services, shabbat, allowed_user: int) -> None:
         self.bot = bot
@@ -744,6 +755,8 @@ class TextRouter:
         self.food_registry = services.food_registry
         # "#task … tomorrow" → the task's due date (see tasks.TaskDue).
         self.task_due = TaskDue(self.logs)
+        self.tasks = TaskWriter(self.logs)
+        self.projects = ProjectWriter(self.logs)
         # Phase 5c thread state (set by bot.py). None = no corrections-by-number
         # and no multi-item split, e.g. in tests that don't need them.
         self.threads: ThreadStore | None = None
@@ -1747,6 +1760,118 @@ class TextRouter:
         await reply("\n".join(lines))
         return True
 
+    async def _try_project_command(self, text: str, reply) -> bool:
+        new_m = re.match(
+            r"^new\s+project[:\s]+(.+?)\s*(?:→|->|:)\s*(.+)$", text.strip(), re.I
+        )
+        next_m = re.match(r"^next\s+(?:for\s+)?(.+?)\s*:\s*(.+)$", text.strip(), re.I)
+        try:
+            if new_m:
+                p = self.projects.create(
+                    new_m.group(1), "", new_m.group(2), source="telegram"
+                )
+                await reply(
+                    f'📂 Project "{p.name}" started. Next action: '
+                    f'"{p.next_action.title if p.next_action else "?"}". /projects'
+                )
+                return True
+            if next_m:
+                p = self.projects.set_next_action(
+                    next_m.group(1), next_m.group(2), source="telegram"
+                )
+                await reply(
+                    f'▶️ {p.name} → "{p.next_action.title if p.next_action else "?"}"'
+                )
+                return True
+        except TaskError as e:
+            if next_m and str(e).startswith("No project matches"):
+                return False  # just a message starting with "next …:"
+            await reply(str(e))
+            return True
+        return False
+
+    async def _try_task_command(self, text: str, lower: str, reply) -> bool:
+        """Task changes on today's open agenda items, by their number in
+        /agenda. Returns True if the message was one of these commands."""
+        defer_m = re.match(r"^(?:not\s+today|defer|skip)\s+(\d+)$", lower)
+        push_m = re.match(r"^(?:push|defer)\s+(\d+)\s+(?:to|till|until)\s+(.+)$", lower)
+        drop_m = re.match(r"^drop\s+(\d+)\b\s*(.*)$", lower)
+        note_m = re.match(r"^note\s+(\d+)\s*[:\-–]?\s*(.*)$", lower)
+        wait_m = re.match(r"^(?:waiting|blocked)\s+(\d+)\s+on\s+(.+)$", lower)
+        # "done 2: sent it → follow up Sunday" (the colon/dash keeps plain
+        # "done 2" and "done <name>" for the handlers below)
+        close_m = re.match(r"^done\s+(\d+)\s*[:\-–]\s*(.+)$", lower)
+        m = defer_m or push_m or drop_m or note_m or wait_m or close_m
+        if m is None:
+            return False
+        n = int(m.group(1))
+        open_items = self.agenda.get_open()
+        if n < 1 or n > len(open_items):
+            await reply(f"No open item #{n}.")
+            return True
+        item = open_items[n - 1]
+        # the user's own casing for reasons and notes
+        rest = ""
+        if m is drop_m or m is note_m or m is wait_m or m is close_m:
+            orig = re.match(m.re.pattern, text.strip(), re.IGNORECASE)
+            rest = (orig.group(2) if orig else m.group(2)).strip()
+        try:
+            if m is defer_m:
+                task = self.tasks.defer(item["id"], source="telegram")
+                await reply(
+                    f'⏭ "{item["text"]}" moved to tomorrow'
+                    + (f" (pushed {task.deferrals}×)" if task.deferrals > 1 else "")
+                    + "."
+                )
+            elif m is push_m:
+                today = self.tasks.today()
+                until = parse_due(m.group(2), today)[0]
+                if until is None:
+                    await reply(f'Couldn\'t read a day from "{m.group(2)}".')
+                    return True
+                task = self.tasks.defer(item["id"], until, source="telegram")
+                await reply(
+                    f'⏭ "{item["text"]}" moved to {describe_due(until, today)}'
+                    + (f" (pushed {task.deferrals}×)" if task.deferrals > 1 else "")
+                    + "."
+                )
+            elif m is drop_m:
+                if not rest:
+                    await reply(f"Why drop it? Send: drop {n} <reason>")
+                    return True
+                self.tasks.drop(item["id"], rest, source="telegram")
+                await reply(f'🗑 "{item["text"]}" dropped: {rest}')
+            elif m is close_m:
+                outcome, next_step = _split_next_step(rest)
+                done, nxt = self.tasks.complete(
+                    item["id"], outcome, next_step, source="telegram"
+                )
+                msg = f'✅ "{item["text"]}" done. {encourage()}'
+                if nxt:
+                    when = (
+                        f" (due {describe_due(date.fromisoformat(nxt.due), self.tasks.today())})"
+                        if nxt.due
+                        else ""
+                    )
+                    msg += f'\n➡️ Next: "{nxt.title}"{when}'
+                await reply(msg)
+            elif m is wait_m:
+                task = self.tasks.block(item["id"], rest, source="telegram")
+                await reply(
+                    f'⏳ "{item["text"]}" is waiting on {rest}. Off the agenda; '
+                    f"I'll ask on {date.fromisoformat(task.nudge_after):%a %-d %b}. "
+                    "/waiting lists it."
+                )
+            else:
+                if not rest:
+                    await reply(f"Send: note {n} <text>")
+                    return True
+                self.tasks.add_note(item["id"], rest, source="telegram")
+                await reply(f'📝 Note added to "{item["text"]}".')
+        except TaskError as e:
+            await reply(str(e))
+        return True
+
     async def _process_text(
         self, text: str, reply, chat_id: int = 0, extra: dict | None = None
     ) -> None:
@@ -1776,6 +1901,13 @@ class TextRouter:
             old_text = self.agenda.edit_item(actual_id, new_text)
             self.logs.write("edit", f"item {n}: '{old_text}' → '{new_text}'")
             await reply(f"✏️ Item {n} updated.")
+            return
+
+        # not today N / push N to <day> / drop N <reason> / note N <text>
+        if await self._try_task_command(text, lower, reply):
+            return
+        # new project <name> → <action> / next <project>: <action>
+        if await self._try_project_command(text, reply):
             return
 
         # done N / missed N — mark by number
