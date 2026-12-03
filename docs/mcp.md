@@ -815,3 +815,45 @@ summary. Now:
 - The entry is written by `food_format.food_log_content`, the same function
   the Telegram confirm flow uses, so `logs._parse_macros` reads it back.
 - `log_entry` refuses tag "food" and points to `log_food`.
+
+## Tasks rebuild: recurring tasks (commit 7)
+
+A repeating task is an ordinary task plus a `repeat` event,
+`{"rule": {"n", "unit", "after_done"?, "day"?, "weekday"?}}` (`null` stops it).
+The rule is read by a fixed grammar in `ops/recurrence.py`, no model:
+`daily`, `weekly`, `monthly`, `quarterly`, `yearly`, `every N
+days|weeks|months|years`, `every other week`, `every <weekday>`, each
+optionally followed by `after done`.
+
+**One instance at a time.** Marking an instance done or missed, by any route
+(Done/Missed buttons, `done N`, `complete_task`, `set_task_status`), makes
+`TaskWriter` write the next one: a new #task entry with the same title,
+`extra.repeats_from = "entry:N"`, its own `repeat` event, and a due date from
+the rule. The closing status event carries `fields.repeat_next`. Each
+instance has its own history, outcome and notes, and the agenda never shows
+more than one. Dropping an instance (with a reason) ends the series; to pause,
+use `set_task_repeat(..., "off")` and turn it on again later.
+
+**Next due date.**
+- On schedule (default): the instance's due date plus the interval. A
+  quarterly OPI due 10 Dec and done on the 14th is next due 10 Mar. Periods
+  already past are skipped: a weekly task ignored for a month comes back once.
+- `after done`: the day it was finished plus the interval ("haircut every 4
+  weeks after done").
+- Months keep their day: a series started on 31 Jan is due 28 Feb, then 31 Mar.
+- An undated task gets a first due date when it starts repeating: today, or
+  the next matching weekday for `every <weekday>`.
+
+`Agenda.mark_status` (the Done/Missed buttons and `done N`) used to write its
+own status event; it now goes through `TaskWriter.set_status`, so repeats work
+from every route.
+
+MCP: `set_task_repeat(task_id, every)`; `list_tasks` shows `repeat` (the rule
+in words), `repeats_from` and `repeat_next`. Telegram: `repeat <N | part of
+the name> <rule>` (`repeat mock OPI quarterly`, `repeat 2 off`); a repeating
+item shows 🔁 in /agenda and the morning "Due today".
+
+Data flow: `repeat` event → fold sets `Task.repeat` → done/missed via
+`TaskWriter` → `_repeat_next` writes the new entry + its `repeat` event → the
+status event links them → the new instance shows up on its due day like any
+task.

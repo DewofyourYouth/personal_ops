@@ -659,6 +659,23 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
         return _call(writes.unblock_task, task_id, note=note)
 
     @server.tool(annotations=_WRITE)
+    def set_task_repeat(task_id: str, every: str) -> dict[str, Any]:
+        """Make an open task recur, or stop it. When an instance is marked done
+        or missed (by any route), the next one is created as a new task due by
+        the rule; past periods are skipped, so it never piles up. Dropping an
+        instance ends the series. list_tasks shows `repeat`, `repeats_from`
+        and `repeat_next`.
+
+        Args:
+            task_id: "entry:N" of an open task (create it with add_task first).
+            every: "daily", "weekly", "monthly", "quarterly", "yearly",
+                "every N days|weeks|months|years", "every <weekday>"; add
+                "after done" to count from completion instead of the due date
+                ("every 4 weeks after done"). "off" stops repeating.
+        """
+        return _call(writes.set_task_repeat, task_id, every)
+
+    @server.tool(annotations=_WRITE)
     def capture(text: str) -> dict[str, Any]:
         """Drop something in the inbox without deciding what it is yet. Use
         when the user says "capture", "inbox" or "remind me to think about".

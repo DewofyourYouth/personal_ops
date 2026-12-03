@@ -25,6 +25,11 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from tg_common import encourage, safe_answer
 
 
+def _repeat_mark(item: dict) -> str:
+    """ " 🔁" on a repeating task, so finishing it visibly brings the next one."""
+    return " 🔁" if item.get("repeat") else ""
+
+
 class AgendaHandlers:
     def __init__(
         self,
@@ -111,7 +116,7 @@ class AgendaHandlers:
         lines = ["📋 <b>Open items:</b>\n"]
         rows = []
         for i, item in enumerate(open_items, 1):
-            lines.append(f"{i}. {html.escape(item['text'])}")
+            lines.append(f"{i}. {html.escape(item['text'])}{_repeat_mark(item)}")
             rows.append(AgendaHandlers._item_buttons(i, item["id"]))
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -313,7 +318,7 @@ class AgendaHandlers:
             late = ""
             if item["late"]:
                 late = f" <i>(was due {date.fromisoformat(item['due']):%a %-d %b})</i>"
-            lines.append(f"{n}. {html.escape(item['text'])}{late}")
+            lines.append(f"{n}. {html.escape(item['text'])}{_repeat_mark(item)}{late}")
             rows.append(self._item_buttons(n, item["id"]))
         await self.bot.send_message(
             chat_id=chat_id,
