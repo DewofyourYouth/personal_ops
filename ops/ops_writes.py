@@ -423,6 +423,34 @@ class OpsWrites:
         )
         return {**out, "status": out["task"]["status"]}
 
+    def complete_task(
+        self,
+        task_id: str,
+        outcome: str = "",
+        next_step: str = "",
+        next_due: str | None = None,
+    ) -> dict[str, Any]:
+        due = self._date(next_due, "next_due") if next_due else None
+        if due and due < self.today():
+            raise WriteError(f"next_due {due} is in the past.")
+        try:
+            done, nxt = self.tasks.complete(
+                self._task_id(task_id), outcome, next_step, due, source=SOURCE
+            )
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "task_id": done.id,
+            "task": done.as_dict(),
+            "next_task": nxt.as_dict() if nxt else None,
+            "assumptions": {
+                "append_only": "one status event (done, with the outcome as its "
+                "note) and, with a next step, one new #task entry",
+                "next_due": "next_due if given, else a day named in next_step, "
+                "else undated",
+            },
+        }
+
     def reschedule_task(self, task_id: str, due: str | None) -> dict[str, Any]:
         due_date = None if due in (None, "", "none") else self._date(due, "due")
         if due_date and due_date < self.today():

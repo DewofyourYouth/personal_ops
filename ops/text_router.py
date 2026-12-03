@@ -753,6 +753,16 @@ def _apply_registry_defaults(estimate: dict, food_registry) -> dict:
     return {"items": merged, "total": _estimate_total(merged)}
 
 
+_NEXT_STEP_RE = re.compile(r"\s*(?:→|->|\bnext\s*:)\s*", re.IGNORECASE)
+
+
+def _split_next_step(text: str) -> tuple[str, str]:
+    """ "sent the PDF → follow up Sunday" → ("sent the PDF", "follow up Sunday").
+    The separator is →, -> or "next:"; without one it's all outcome."""
+    outcome, _, next_step = _NEXT_STEP_RE.sub("\x00", text, count=1).partition("\x00")
+    return outcome.strip(), next_step.strip()
+
+
 class TextRouter:
     def __init__(self, bot, services, shabbat, allowed_user: int) -> None:
         self.bot = bot
@@ -1779,7 +1789,10 @@ class TextRouter:
         drop_m = re.match(r"^drop\s+(\d+)\b\s*(.*)$", lower)
         note_m = re.match(r"^note\s+(\d+)\s*[:\-–]?\s*(.*)$", lower)
         wait_m = re.match(r"^(?:waiting|blocked)\s+(\d+)\s+on\s+(.+)$", lower)
-        m = defer_m or push_m or drop_m or note_m or wait_m
+        # "done 2: sent it → follow up Sunday" (the colon/dash keeps plain
+        # "done 2" and "done <name>" for the handlers below)
+        close_m = re.match(r"^done\s+(\d+)\s*[:\-–]\s*(.+)$", lower)
+        m = defer_m or push_m or drop_m or note_m or wait_m or close_m
         if m is None:
             return False
         n = int(m.group(1))
@@ -1790,7 +1803,7 @@ class TextRouter:
         item = open_items[n - 1]
         # the user's own casing for reasons and notes
         rest = ""
-        if m is drop_m or m is note_m or m is wait_m:
+        if m is drop_m or m is note_m or m is wait_m or m is close_m:
             orig = re.match(m.re.pattern, text.strip(), re.IGNORECASE)
             rest = (orig.group(2) if orig else m.group(2)).strip()
         try:
@@ -1819,6 +1832,20 @@ class TextRouter:
                     return True
                 self.tasks.drop(item["id"], rest, source="telegram")
                 await reply(f'🗑 "{item["text"]}" dropped: {rest}')
+            elif m is close_m:
+                outcome, next_step = _split_next_step(rest)
+                done, nxt = self.tasks.complete(
+                    item["id"], outcome, next_step, source="telegram"
+                )
+                msg = f'✅ "{item["text"]}" done. {encourage()}'
+                if nxt:
+                    when = (
+                        f" (due {describe_due(date.fromisoformat(nxt.due), self.tasks.today())})"
+                        if nxt.due
+                        else ""
+                    )
+                    msg += f'\n➡️ Next: "{nxt.title}"{when}'
+                await reply(msg)
             elif m is wait_m:
                 task = self.tasks.block(item["id"], rest, source="telegram")
                 await reply(
