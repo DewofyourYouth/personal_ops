@@ -15,9 +15,12 @@ bring-your-own-key instance already works without us touching them.
 
 import os
 from dataclasses import dataclass
+from datetime import time
 from functools import cached_property
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from time_of_day import bedtime_from_env
 
 # Storage lives under ops/log/ relative to this file — robust to the working
 # directory the process was launched from (the old getcwd() form silently
@@ -46,6 +49,8 @@ class Config:
     # reports confidence (the LLM path doesn't), so this only bites when
     # OPS_CLASSIFIER=embedding. Tune so it fires on roughly 5-10% of messages.
     reclassify_confidence_threshold: float = 0.55
+    # When "bedtime" task nudges go out (OPS_BEDTIME, HH:MM; see time_of_day.py).
+    bedtime: time = time(20, 0)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -64,6 +69,7 @@ class Config:
             reclassify_confidence_threshold=float(
                 os.environ.get("OPS_RECLASSIFY_CONF", "0.55")
             ),
+            bedtime=bedtime_from_env(),
         )
 
     @cached_property

@@ -12,17 +12,32 @@ date has come. All writes go through tasks.TaskWriter.
 08:30 job) sends the weekly review with Today / Someday / Drop buttons on
 overdue and undated tasks (see ops/inbox.py, ops/weekly_review.py).
 
+Time-of-day nudges (commit 8): `send_timed`, called every minute with the
+reminders check, sends each open task whose `at` time has come (🌙 bedtime or
+⏰ HH:MM) with ✅ Done / ❌ Missed / ⏭ Tomorrow buttons (`tt_` callbacks).
+
 Blocking itself is a text command (`waiting N on <who>`, handled by the text
 router) or the MCP `block_task` tool.
 """
 
 import html
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime, time
+
+import time_of_day
 
 import weekly_review
 from inbox import Inbox, inbox_items
 from projects import ProjectStore
-from tasks import DEFAULT_NUDGE_DAYS, Task, TaskError, TaskStore, TaskWriter, nudges_due
+from tasks import (
+    DEFAULT_NUDGE_DAYS,
+    Task,
+    TaskError,
+    TaskStore,
+    TaskWriter,
+    nudges_due,
+    timed_due,
+)
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 from tg_common import safe_answer
@@ -53,6 +68,7 @@ class TaskHandlers:
         app.add_handler(CallbackQueryHandler(self.handle_inbox, pattern="^ib_"))
         app.add_handler(CallbackQueryHandler(self.handle_review, pattern="^wr_"))
         app.add_handler(CallbackQueryHandler(self.handle_callback, pattern="^tb_"))
+        app.add_handler(CallbackQueryHandler(self.handle_timed, pattern="^tt_"))
 
     def _blocked(self) -> list[Task]:
         return sorted(
@@ -169,6 +185,70 @@ class TaskHandlers:
         await self.bot.send_message(
             chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard
         )
+
+    # --- time-of-day nudges ---
+
+    async def send_timed(
+        self,
+        chat_id: int,
+        now: datetime,
+        bedtime: time,
+        sent: set[str],
+        remember: Callable[[str], None],
+    ) -> None:
+        """Send each task whose time-of-day nudge is due now and isn't in
+        `sent` (the day's already-sent markers); `remember` records each
+        marker as soon as its message is out, so a failure later in the loop
+        can't make it go out again."""
+        for task in timed_due(TaskStore(self.logs.db).all(), now, bedtime):
+            marker = f"at:{task.id}"
+            if marker in sent:
+                continue
+            label = "🌙 Bedtime" if task.at == time_of_day.BEDTIME else f"⏰ {task.at}"
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=f"{label}: <b>{html.escape(task.title)}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "✅ Done", callback_data=f"tt_done:{task.entry_id}"
+                            ),
+                            InlineKeyboardButton(
+                                "❌ Missed", callback_data=f"tt_missed:{task.entry_id}"
+                            ),
+                            InlineKeyboardButton(
+                                "⏭ Tomorrow", callback_data=f"tt_defer:{task.entry_id}"
+                            ),
+                        ]
+                    ]
+                ),
+            )
+            remember(marker)
+
+    async def handle_timed(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        action, _, raw_id = query.data.partition(":")
+        try:
+            if self.tasks.get(int(raw_id)).status != "open":
+                raise TaskError("already handled")  # a second tap
+            match action:
+                case "tt_done" | "tt_missed":
+                    status = action.removeprefix("tt_")
+                    task = self.tasks.set_status(int(raw_id), status, source="telegram")
+                    icon = "✅" if status == "done" else "❌"
+                    result = f"{icon} {html.escape(task.title)}: {status}."
+                case _:
+                    task = self.tasks.defer(int(raw_id), source="telegram")
+                    result = f"⏭ {html.escape(task.title)}: tomorrow."
+        except (TaskError, ValueError):
+            await safe_answer(query, "Already handled — see /agenda.")
+            return
+        if task.repeat_next:
+            result += " 🔁 Next one is scheduled."
+        await safe_answer(query)
+        await query.edit_message_text(result, parse_mode="HTML")
 
     # --- inbox ---
 

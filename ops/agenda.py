@@ -40,6 +40,7 @@ def _item(task: Task, day: date) -> dict:
         "late": bool(task.due and task.due < day.isoformat()),
         "priority": task.priority,
         "repeat": task.rule.describe() if task.rule else None,
+        "at": task.at,
     }
 
 

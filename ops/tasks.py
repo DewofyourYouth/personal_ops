@@ -31,6 +31,9 @@ op='status' and carry the status in the `status` column.
                 is a new #task entry (extra.repeats_from = "entry:N", with the
                 same rule) and the status event carries fields.repeat_next.
                 Dropping an instance ends the series.
+    at          {"at": "HH:MM" | "bedtime" | null}   a time-of-day nudge
+                (time_of_day.py): on a day it's on the agenda and open,
+                Telegram sends it at that time. Repeats carry it over.
 
 An op this code doesn't know is skipped, so an old reader never misreads a
 newer log. `TaskWriter` validates and writes all of these; MCP and Telegram
@@ -54,6 +57,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from location import current_tz
+import time_of_day
 from recurrence import Rule, anchored, first_due, next_due, parse_rule
 from task_due import parse_due
 
@@ -67,6 +71,7 @@ KNOWN_OPS = (
     "block",
     "unblock",
     "repeat",
+    "at",
 )
 DEFAULT_NUDGE_DAYS = 3
 
@@ -93,6 +98,7 @@ class Task:
     repeat: dict[str, Any] | None = None  # recurrence.Rule fields
     repeats_from: str | None = None  # the instance this one repeats
     repeat_next: str | None = None  # the instance created when this closed
+    at: str | None = None  # "HH:MM" or "bedtime": the time-of-day nudge
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -144,6 +150,8 @@ class Task:
             out["repeats_from"] = self.repeats_from
         if self.repeat_next:
             out["repeat_next"] = self.repeat_next
+        if self.at:
+            out["at"] = self.at
         return out
 
     @property
@@ -221,6 +229,9 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
         case "repeat":
             rule = fields.get("rule")
             task.repeat = rule if isinstance(rule, dict) else None
+        case "at":
+            at = fields.get("at")
+            task.at = at if isinstance(at, str) else None
         case _:
             return
     task.events.append({"op": op, "ts": ev["ts"], **fields})
@@ -435,7 +446,33 @@ class TaskWriter:
         record(
             self.logs, entry_id, "repeat", source=source, fields={"rule": task.repeat}
         )
+        if task.at:
+            record(self.logs, entry_id, "at", source=source, fields={"at": task.at})
         return {"repeat_next": f"entry:{entry_id}"}
+
+    def set_at(self, task_id: str | int, at: str | None, *, source: str) -> Task:
+        """A time-of-day nudge: "21:30", "9pm" or "bedtime" (see
+        time_of_day.parse_at), or None/"off" to remove it. An undated task is
+        made due today, since the nudge only goes out on days it's due."""
+        task = self._open(task_id)
+        raw = (at or "").strip()
+        if raw.lower() in ("", "off", "none", "never", "stop"):
+            if task.at is None:
+                return task
+            return self._write(task, "at", source, fields={"at": None})
+        try:
+            value = time_of_day.parse_at(raw)
+        except ValueError as e:
+            raise TaskError(str(e)) from None
+        if task.due is None:
+            record(
+                self.logs,
+                task.entry_id,
+                "reschedule",
+                source=source,
+                fields={"due": self.today().isoformat()},
+            )
+        return self._write(task, "at", source, fields={"at": value})
 
     def set_repeat(self, task_id: str | int, every: str | None, *, source: str) -> Task:
         """Make an open task recur ("every 3 months", "weekly after done";
@@ -612,6 +649,20 @@ class TaskWriter:
         if not task.blocked:
             raise TaskError(f"{task.id} isn't blocked.")
         return self._write(task, "unblock", source, fields={"note": note.strip()[:500]})
+
+
+def timed_due(tasks: list[Task], now: datetime, bedtime) -> list[Task]:
+    """Open, unblocked tasks on today's agenda whose time-of-day nudge is in
+    its window now (time_of_day.due_now). The caller remembers which it sent."""
+    today = now.date()
+    return [
+        t
+        for t in tasks
+        if t.at
+        and t.status == "open"
+        and on_agenda(t, today, today)
+        and time_of_day.due_now(t.at, now, bedtime)
+    ]
 
 
 def nudges_due(tasks: list[Task], today: date) -> list[Task]:

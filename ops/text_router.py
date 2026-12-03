@@ -43,6 +43,7 @@ from llm import (
 from location import current_tz
 from media import send_sticker
 from tags import PREFIXES
+import time_of_day
 from food_format import estimate_total as _estimate_total
 from food_format import food_log_content as _food_log_content
 from task_due import describe_due, parse_due
@@ -737,6 +738,8 @@ _REPEAT_RE = re.compile(
     r"|off|never|stop)\b.*)$",
     re.IGNORECASE,
 )
+# "nudge <N | name> at <time | bedtime>" or "nudge <N | name> off"
+_NUDGE_AT_RE = re.compile(r"^nudge\s+(.+)\s+(?:at\s+(.+?)|(off))$", re.IGNORECASE)
 _NEXT_STEP_RE = re.compile(r"\s*(?:→|->|\bnext\s*:)\s*", re.IGNORECASE)
 
 
@@ -1796,6 +1799,57 @@ class TextRouter:
             return True
         return False
 
+    async def _task_by_ref(self, ref: str, reply) -> int | None:
+        """A task's entry id from a number on today's /agenda or a part of an
+        open task's name that matches exactly one. Replies and returns None
+        when it can't tell which."""
+        if ref.isdigit():
+            open_items = self.agenda.get_open()
+            n = int(ref)
+            if n < 1 or n > len(open_items):
+                await reply(f"No open item #{n}.")
+                return None
+            return open_items[n - 1]["id"]
+        hits = [
+            t
+            for t in TaskStore(self.tasks.logs.db).all()
+            if t.status == "open" and ref.lower() in t.title.lower()
+        ]
+        if len(hits) != 1:
+            names = "; ".join(f'"{t.title}"' for t in hits[:5])
+            await reply(
+                f'No open task matches "{ref}".'
+                if not hits
+                else f'"{ref}" matches {len(hits)} tasks ({names}). Be more specific.'
+            )
+            return None
+        return hits[0].entry_id
+
+    async def _try_at_command(self, text: str, reply) -> bool:
+        """`nudge 2 at bedtime`, `nudge mock OPI at 15:00`, `nudge 2 off`:
+        a time-of-day nudge on a task (see time_of_day.py)."""
+        m = _NUDGE_AT_RE.match(text.strip())
+        if m is None:
+            return False
+        task_id = await self._task_by_ref(m.group(1).strip(), reply)
+        if task_id is None:
+            return True
+        try:
+            task = self.tasks.set_at(
+                task_id, (m.group(2) or m.group(3)).strip(), source="telegram"
+            )
+        except TaskError as e:
+            await reply(str(e))
+            return True
+        if task.at is None:
+            await reply(f'"{task.title}" has no time-of-day nudge now.')
+        else:
+            await reply(
+                f'{time_of_day.describe(task.at)}: I\'ll send "{task.title}" then '
+                "on each day it's due and still open."
+            )
+        return True
+
     async def _try_repeat_command(self, text: str, reply) -> bool:
         """`repeat 2 every 3 months`, `repeat mock OPI quarterly`, `repeat 2
         off`. The task is a number on today's /agenda, or a part of an open
@@ -1804,28 +1858,9 @@ class TextRouter:
         if m is None:
             return False
         ref, every = m.group(1).strip(), m.group(2).strip()
-        if ref.isdigit():
-            open_items = self.agenda.get_open()
-            n = int(ref)
-            if n < 1 or n > len(open_items):
-                await reply(f"No open item #{n}.")
-                return True
-            task_id = open_items[n - 1]["id"]
-        else:
-            hits = [
-                t
-                for t in TaskStore(self.tasks.logs.db).all()
-                if t.status == "open" and ref.lower() in t.title.lower()
-            ]
-            if len(hits) != 1:
-                names = "; ".join(f'"{t.title}"' for t in hits[:5])
-                await reply(
-                    f'No open task matches "{ref}".'
-                    if not hits
-                    else f'"{ref}" matches {len(hits)} tasks ({names}). Be more specific.'
-                )
-                return True
-            task_id = hits[0].entry_id
+        task_id = await self._task_by_ref(ref, reply)
+        if task_id is None:
+            return True
         try:
             task = self.tasks.set_repeat(task_id, every, source="telegram")
         except TaskError as e:
@@ -1957,6 +1992,9 @@ class TextRouter:
 
         # repeat <N | part of a task's name> every 3 months / … off
         if await self._try_repeat_command(text, reply):
+            return
+        # nudge <N | part of a task's name> at bedtime / at 15:00 / off
+        if await self._try_at_command(text, reply):
             return
         # not today N / push N to <day> / drop N <reason> / note N <text>
         if await self._try_task_command(text, lower, reply):

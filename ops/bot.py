@@ -1142,6 +1142,22 @@ async def handle_context_callback(update: Update, context: ContextTypes.DEFAULT_
 # function delegates to the feature instance built in main().
 async def check_reminders():
     await reminders_feature.run_due_check()
+    await timed_task_nudges()
+
+
+async def timed_task_nudges():
+    """Tasks with a time-of-day nudge (🌙 bedtime / ⏰ HH:MM) whose time has
+    come, once each per day (the same per-day dedup file as the calendar
+    reminders). Quiet on Shabbat; a nudge missed then isn't sent late."""
+    if shabbat_.quiet_now():
+        return
+    await task_feature.send_timed(
+        ALLOWED_USER,
+        datetime.now(current_tz()),
+        config.bedtime,
+        _load_reminded(),
+        _save_reminded,
+    )
 
 
 # Same pattern for the hypothesis follow-up job.

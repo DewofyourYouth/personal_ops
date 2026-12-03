@@ -138,6 +138,7 @@ OPENAI_API_KEY=your_openai_api_key
 OPS_MODEL=claude-sonnet-4-6            # optional, default shown
 OPS_PLAN_HOUR=8                        # optional, default shown
 OPS_PLAN_MINUTE=0                      # optional
+OPS_BEDTIME=20:00                      # optional: when "bedtime" task nudges go out
 OPS_CLASSIFIER=hybrid                  # optional: hybrid (default) | embedding | llm
 OPS_RECLASSIFY_CONF=0.55               # optional: low-confidence picker threshold
 ```

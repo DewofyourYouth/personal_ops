@@ -597,6 +597,17 @@ class OpsWrites:
             "weekday) as its first due date",
         )
 
+    def set_task_time(self, task_id: str, at: str) -> dict[str, Any]:
+        return self._task_write(
+            self.tasks.set_at,
+            task_id,
+            at,
+            assumption="Telegram sends the task at that time on each day it's "
+            "on the agenda and still open (once a day, within 2 hours; not on "
+            "Shabbat). 'bedtime' follows the OPS_BEDTIME setting. An undated "
+            "task was made due today",
+        )
+
     def unblock_task(self, task_id: str, note: str = "") -> dict[str, Any]:
         return self._task_write(
             self.tasks.unblock,

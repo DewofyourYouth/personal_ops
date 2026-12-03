@@ -857,3 +857,37 @@ Data flow: `repeat` event → fold sets `Task.repeat` → done/missed via
 `TaskWriter` → `_repeat_next` writes the new entry + its `repeat` event → the
 status event links them → the new instance shows up on its due day like any
 task.
+
+## Tasks rebuild: time-of-day nudges (commit 8)
+
+A task can carry an `at` time, as a task event `at {"at": "HH:MM" |
+"bedtime" | null}` (`ops/time_of_day.py`). On each day the task is on the
+agenda and still open (and not blocked), Telegram sends it at that time with
+✅ Done / ❌ Missed / ⏭ Tomorrow buttons, as well as listing it in the morning
+"Due today".
+
+- **Bedtime** is stored as the word and looked up when the nudge goes out,
+  from `OPS_BEDTIME` (HH:MM, default 20:00; a bad value fails startup). Change
+  the setting and every bedtime nudge moves.
+- **Once a day, inside a window.** The check runs every minute with the
+  reminders (`check_reminders` → `timed_task_nudges`). A nudge goes out from
+  its time until 2 hours later, once per task per day: each sent nudge is
+  written to the same per-day `YYYY-MM-DD-reminded.txt` file the calendar
+  reminders use, right after it's sent. A restart inside the window still
+  sends it; a restart hours later doesn't send a stale one.
+- Quiet on Shabbat (a nudge missed then isn't sent late).
+- An undated task becomes due today when it gets a time (the nudge only goes
+  out on days it's due). A recurring task's next instance keeps the time, so
+  "read with Moshe Noach, daily, at bedtime" is `set_task_repeat` + `set_task_time`.
+- Habits stay in Habitify (single source of truth). For a habit that needs a
+  bedtime prompt, Habitify's own reminders do that; this is for tasks.
+
+MCP: `set_task_time(task_id, at)` ("21:30", "9pm", "bedtime", "off");
+`list_tasks` shows `at`. Telegram: `nudge <N | part of the name> at bedtime`,
+`nudge 2 at 15:00`, `nudge 2 off`; /agenda shows 🌙 bedtime / ⏰ HH:MM.
+
+Data flow: `at` event → fold sets `Task.at` → every minute, `timed_due(now,
+bedtime)` picks open tasks on today's agenda inside their window →
+`TaskHandlers.send_timed` skips markers already in today's reminded file,
+sends, records the marker → a button → `TaskWriter.set_status` / `defer`
+(a done/missed repeat brings the next instance).

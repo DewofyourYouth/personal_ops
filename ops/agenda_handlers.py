@@ -11,6 +11,8 @@ Note: `morning_plan` (the scheduled job) stays in bot.py and calls
 
 import asyncio
 import html
+
+import time_of_day
 from datetime import date
 
 from agenda import Agenda
@@ -26,8 +28,12 @@ from tg_common import encourage, safe_answer
 
 
 def _repeat_mark(item: dict) -> str:
-    """ " 🔁" on a repeating task, so finishing it visibly brings the next one."""
-    return " 🔁" if item.get("repeat") else ""
+    """ " 🔁" on a repeating task (finishing it brings the next one), and its
+    time-of-day nudge (" 🌙 bedtime", " ⏰ 15:00")."""
+    marks = " 🔁" if item.get("repeat") else ""
+    if item.get("at"):
+        marks += f" {time_of_day.describe(item['at'])}"
+    return marks
 
 
 class AgendaHandlers:

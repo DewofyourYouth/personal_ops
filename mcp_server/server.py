@@ -676,6 +676,22 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
         return _call(writes.set_task_repeat, task_id, every)
 
     @server.tool(annotations=_WRITE)
+    def set_task_time(task_id: str, at: str) -> dict[str, Any]:
+        """Give an open task a time-of-day nudge: Telegram sends it at that
+        time (with Done / Missed / Tomorrow buttons) on each day it's due and
+        still open, not just in the morning list. Combine with
+        set_task_repeat for a daily routine ("read with Moshe Noach" daily at
+        bedtime). Repeats keep the time.
+
+        Args:
+            task_id: "entry:N" of an open task. An undated task becomes due today.
+            at: "21:30", "9pm", or "bedtime" (the user's OPS_BEDTIME setting;
+                stored as the word, so changing the setting moves it). "off"
+                removes the nudge.
+        """
+        return _call(writes.set_task_time, task_id, at)
+
+    @server.tool(annotations=_WRITE)
     def capture(text: str) -> dict[str, Any]:
         """Drop something in the inbox without deciding what it is yet. Use
         when the user says "capture", "inbox" or "remind me to think about".
