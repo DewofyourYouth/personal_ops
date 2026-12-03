@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import html
 import json
+import re
 import secrets
 import sqlite3
 import sys
@@ -60,19 +61,35 @@ PENDING_TTL_S = 600  # an unanswered consent page expires after 10 minutes
 MAX_FAILED_LOGINS = 5
 LOCKOUT_S = 15 * 60
 
-# Hosted Claude apps use exactly this callback; Claude Code uses a loopback
-# redirect on a random port. Nothing else may register.
+# Who may register (every login still needs the consent password):
+# - hosted Claude apps: exactly CLAUDE_CALLBACK;
+# - Claude Code: a loopback redirect on a random port;
+# - ChatGPT: CHATGPT_CALLBACK when the authorization server sends RFC 9207 `iss`
+#   in its redirects (the SDK doesn't), otherwise a per-connector
+#   https://chatgpt.com/connector/oauth/<callback_id>. Both are allowed so either
+#   mode works.
 CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+CHATGPT_CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
+_CHATGPT_CALLBACK_ID = re.compile(r"/connector/oauth/[A-Za-z0-9_-]+")
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1"}
 
 
 def redirect_uri_allowed(uri: str) -> bool:
-    if uri == CLAUDE_CALLBACK:
+    if uri in (CLAUDE_CALLBACK, CHATGPT_CALLBACK):
         return True
     p = urlparse(uri)
-    return (
-        p.scheme == "http" and p.hostname in _LOOPBACK_HOSTS and p.path == "/callback"
-    )
+    match p.scheme, p.hostname:
+        case "http", host if host in _LOOPBACK_HOSTS:
+            return p.path == "/callback"
+        case "https", "chatgpt.com":
+            return (
+                p.port is None
+                and not p.query
+                and not p.fragment
+                and _CHATGPT_CALLBACK_ID.fullmatch(p.path) is not None
+            )
+        case _:
+            return False
 
 
 # --- Password hashing (stdlib scrypt) ---
@@ -229,7 +246,7 @@ class OpsAuthProvider:
         if not uris or bad:
             raise RegistrationError(
                 "invalid_redirect_uri",
-                f"Only {CLAUDE_CALLBACK} or http://localhost|127.0.0.1:<port>/callback "
+                f"Only Claude, Claude Code or ChatGPT callbacks "
                 f"may register; got {bad or 'none'}",
             )
         self.store.execute(
@@ -330,7 +347,7 @@ class OpsAuthProvider:
         err = f'<p class="err">{html.escape(error)}</p>' if error else ""
         body = f"""
 <h1>Personal Ops</h1>
-<p><b>{html.escape(host)}</b> wants read access to your Personal Ops data.</p>
+<p><b>{html.escape(host)}</b> wants access to your Personal Ops data.</p>
 {err}
 <form method="post" action="{self.issuer_url}/consent">
   <input type="hidden" name="request" value="{html.escape(request_id)}">
