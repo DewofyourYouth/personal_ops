@@ -43,6 +43,8 @@ from llm import (
 from location import current_tz
 from media import send_sticker
 from tags import PREFIXES
+from food_format import estimate_total as _estimate_total
+from food_format import food_log_content as _food_log_content
 from task_due import describe_due, parse_due
 from projects import ProjectWriter
 from tasks import TaskDue, TaskError, TaskWriter
@@ -666,20 +668,6 @@ def _format_food_estimate(raw: str, estimate: dict) -> str:
     )
 
 
-def _food_log_content(raw: str, estimate: dict) -> str:
-    """The entry stored in the log once confirmed: a summary line + per-item kcal."""
-    t = estimate["total"]
-    lines = [
-        f"{raw} — ~{t['kcal']} kcal, {t['protein_g']}g protein, "
-        f"{t['fat_g']}g fat, {t['carbs_g']}g carbs"
-    ]
-    for i in estimate["items"]:
-        lines.append(
-            f"  • {i['name']} ({i.get('portion', '')}): {round(i.get('kcal', 0))} kcal"
-        )
-    return "\n".join(lines)
-
-
 def _registry_items(
     parts: list[tuple[str, float]], food_registry
 ) -> tuple[list[dict], list[tuple[str, float]], bool]:
@@ -719,17 +707,6 @@ def _registry_items(
             }
         )
     return known_items, unmatched_parts, all_exact
-
-
-def _estimate_total(items: list[dict]) -> dict:
-    """Sum an items list into the {"kcal","protein_g","fat_g","carbs_g"} total shape,
-    matching planner.estimate_food's own rounding (kcal to an int, macros to 1dp)."""
-    return {
-        "kcal": round(sum(i.get("kcal", 0) for i in items)),
-        "protein_g": round(sum(i.get("protein_g", 0) for i in items), 1),
-        "fat_g": round(sum(i.get("fat_g", 0) for i in items), 1),
-        "carbs_g": round(sum(i.get("carbs_g", 0) for i in items), 1),
-    }
 
 
 def _part_display_text(item_text: str, mult: float) -> str:

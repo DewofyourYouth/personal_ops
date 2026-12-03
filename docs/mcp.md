@@ -797,3 +797,21 @@ MCP: `get_weekly_review`, `list_inbox`, `capture`, `triage_inbox`.
 Telegram: `/inbox` (one item at a time: Task / Someday / Note / Drop),
 `/review`, and a Sunday 08:30 job sending the summary plus the overdue and
 undated tasks, 8 at a time, with 📅 Today / 💤 Someday / 🗑 Drop.
+
+## Food logged through Claude carries macros (`log_food`)
+
+`log_entry(tag="food")` wrote free text with no numbers, so a meal logged
+through Claude counted as nothing in `/foodlog`, `/macros` and the daily food
+summary. Now:
+
+- `log_food(description, items, date, idempotency_key)`: Claude estimates
+  each item (name, portion, kcal, protein_g, fat_g, carbs_g, optional
+  servings) and tells the user the total. The server doesn't call a model;
+  the estimate is the caller's, stored as given.
+- Items whose name matches a saved food default exactly (`#default …`, the
+  food registry) use the saved numbers × servings instead, the same "your own
+  numbers beat a fresh guess" rule Telegram applies. `assumptions.from_registry`
+  lists them.
+- The entry is written by `food_format.food_log_content`, the same function
+  the Telegram confirm flow uses, so `logs._parse_macros` reads it back.
+- `log_entry` refuses tag "food" and points to `log_food`.

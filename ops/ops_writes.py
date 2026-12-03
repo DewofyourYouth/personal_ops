@@ -21,6 +21,8 @@ from typing import Any
 
 import guardrails as gr
 from agenda import Agenda
+from food_format import estimate_total, food_log_content
+from food_registry import FoodRegistry
 from domains import Domain, DomainConfigError, load_domains
 from location import current_tz
 from logs import Logs
@@ -157,6 +159,11 @@ class OpsWrites:
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         tag = _tag(tag)
+        if tag == "food":
+            raise WriteError(
+                "Log food with log_food, passing your macro estimate per item, "
+                "so it counts in /foodlog and /macros."
+            )
         content = _text(content, "content")
         d = self._date(day, "date")
         today = self.today()
@@ -196,6 +203,86 @@ class OpsWrites:
                 else f"queued for {describe_due(due, today)}"
             )
         return out
+
+    def log_food(
+        self,
+        description: str,
+        items: list[dict[str, Any]],
+        day: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        description = _text(description, "description", 500)
+        if not items:
+            raise WriteError("items is empty: give at least one item with an estimate.")
+        if len(items) > 30:
+            raise WriteError("items has more than 30 entries.")
+        d = self._date(day, "date")
+        today = self.today()
+        if d > today or (today - d).days > MAX_BACKDATE_DAYS:
+            raise WriteError(
+                f"date {d} must be today or up to {MAX_BACKDATE_DAYS} days back."
+            )
+        uid = self._uid("entry", idempotency_key)
+        if uid and (existing := self.db.entry_by_uid(uid)):
+            return {"entry": self._entry_out(dict(existing)), "duplicate": True}
+
+        registry = FoodRegistry(self.db)
+        clean: list[dict[str, Any]] = []
+        from_registry: list[str] = []
+        for n, item in enumerate(items, 1):
+            name = _text(str(item.get("name") or ""), f"items[{n}].name", 200)
+            try:
+                servings = float(item.get("servings") or 1)
+            except (TypeError, ValueError):
+                raise WriteError(f"items[{n}].servings is not a number.") from None
+            hit = registry.lookup(name)
+            if hit and hit["exact"]:
+                # The user's saved numbers beat a fresh guess (as in Telegram).
+                from_registry.append(name)
+                clean.append(
+                    {
+                        "name": hit["alias"],
+                        "portion": item.get("portion") or hit.get("serving_note") or "",
+                        **{
+                            k: hit[k] * servings
+                            for k in ("kcal", "protein_g", "fat_g", "carbs_g")
+                        },
+                    }
+                )
+                continue
+            macros = {}
+            for k in ("kcal", "protein_g", "fat_g", "carbs_g"):
+                try:
+                    v = float(item[k])
+                except (KeyError, TypeError, ValueError):
+                    raise WriteError(
+                        f"items[{n}].{k} is missing or not a number: estimate it."
+                    ) from None
+                if not 0 <= v <= 5000:
+                    raise WriteError(f"items[{n}].{k}={v} is out of range.")
+                macros[k] = v * servings
+            clean.append(
+                {"name": name, "portion": str(item.get("portion") or ""), **macros}
+            )
+
+        estimate = {"items": clean, "total": estimate_total(clean)}
+        content = food_log_content(description, estimate)
+        when = None if d == today else datetime.combine(d, time(12), current_tz())
+        entry_id = self.logs.write("food", content, when=when, source=SOURCE, uid=uid)
+        assert entry_id is not None  # only metrics return None
+        return {
+            "entry": self._entry_out(dict(self.db.entry_by_id(entry_id))),
+            "total": estimate["total"],
+            "duplicate": False,
+            "assumptions": {
+                "estimate": "macros are the caller's estimate, stored as given; "
+                "they're approximate",
+                "registry": "items matching the user's saved food defaults "
+                "exactly use the saved numbers × servings instead of the estimate",
+                "from_registry": from_registry,
+                "counted_in": "/foodlog, /macros and the daily food summary",
+            },
+        }
 
     def add_task(
         self,
