@@ -129,6 +129,19 @@ is lowercase letters, digits and `_`. Using a fixed end-of-day `recorded_at` mak
 same day deduplicate (key + timestamp + source). If it runs more than once with different
 times, readers take the day's max anyway.
 
+**Sleep** is the same endpoint with `"key": "sleep"`, the hours slept last night. Run it
+once each morning, after you're up and the watch or band has synced:
+**Find Health Samples** (type **Sleep Analysis**, start date is in the last 1 day, **Source
+is** one device) → keep only the asleep samples (**Filter**: Value is not **In Bed** and not
+**Awake**; on iOS 16+ the asleep values are Core, Deep, REM and Unspecified) → **Get Details
+of Health Sample → Duration** → **Calculate Statistics → Sum** → divide by 3600 if the sum is
+in seconds → round to 2 decimals → POST
+`{"key": "sleep", "value": <hours>, "unit": "h", "recorded_at": "<today>T08:00:00+02:00", "source": "iphone"}`.
+The reading belongs to the morning you woke up (today's date), so a fixed morning
+`recorded_at` keeps reruns deduplicated. As with steps, send one total per device and never
+a sum across devices: a watch and a band both recording the same night would double it.
+The first time, check the number against the Health app's sleep total for that night.
+
 **Backfilling missed days** (e.g. steps since 2026-10-14): Apple Health still has them. Run a
 variant of the Shortcut that repeats over each missing date and sends that day's sum with that
 date's `recorded_at`. Days already stored are skipped as duplicates.
