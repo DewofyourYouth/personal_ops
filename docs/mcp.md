@@ -731,3 +731,36 @@ outcomes. No new op: it's a status event with more in it.
 MCP: `complete_task(task_id, outcome="", next_step="", next_due=None)`.
 Telegram: `done N: <outcome> → <next step>` (also `->` or `next:`); plain
 `done N` and `done <name>` work as before.
+
+## Tasks rebuild: projects with one next action (commit 5)
+
+A project is an outcome bigger than one task. It lives in a new append-only
+`project_events` table (JSONL first; replayed like the other event tables):
+`create {name, outcome}`, `next_action {task}`, `status {status, reason}`
+(active / someday / done / dropped; dropped needs a reason). Ids are
+`project:<slug of the name>`.
+
+**One next action, derived.** `projects.fold` takes the last task set with
+`next_action` and follows its close-the-loop chain (`Task.next_task`, commit
+4) to the end; that task is the next action. So:
+- finishing the next action with `done N: … → <next step>` (or MCP
+  `complete_task` with `next_step`) moves the project on with no extra write;
+- setting a new next action replaces the old one; there is never a second;
+- an active project whose next action isn't open is **stalled** (needs one).
+  A blocked next action is waiting, not stalled.
+
+`list_tasks` adds `project` to tasks in a project's chain.
+
+MCP: `list_projects(include_closed=False)` (stalled first),
+`create_project(name, outcome, next_action)` (next action required: text
+makes a task, or an open "entry:N"), `set_next_action(project, next_action)`,
+`set_project_status(project, status, reason)`. Projects are found by id,
+exact name, or a unique part of the name.
+
+Telegram: `/projects` (⚠️ stalled, ⏳ waiting, ▶️ next action),
+`new project <name> → <first action>`, `next <project>: <action>`. A message
+starting "next …:" that names no project goes through as a normal message.
+
+Data flow: project events + the task fold → `ProjectStore.all()` →
+`list_projects`, `/projects`, and (commit 6) the weekly review's "stalled
+projects" section.

@@ -296,6 +296,7 @@ def test_mcp_tools_are_read_only_and_errors_are_readable(logs):
     assert {t.name for t in tools} == {
         "get_state",
         "list_tasks",
+        "list_projects",
         "get_directives",
         "get_trend",
         "get_entries",

@@ -27,6 +27,7 @@ from logs import Logs
 from ops_queries import QueryError
 from tags import TAGS
 from task_due import describe_due
+from projects import ProjectWriter
 from tasks import TaskDue, TaskError, TaskWriter
 
 SOURCE = "claude"
@@ -97,6 +98,7 @@ class OpsWrites:
         self.task_due = TaskDue(logs)
         self._today = today
         self.tasks = TaskWriter(logs, today)
+        self.projects = ProjectWriter(logs, today)
 
     def today(self) -> date:
         return self._today or datetime.now(current_tz()).date()
@@ -513,6 +515,38 @@ class OpsWrites:
             int(rest),
             assumption="linking the same note twice is a no-op; the note "
             "shows its current (corrected) text",
+        )
+
+    # --- projects (tasks plan, commit 5) ---
+
+    def _project_write(self, fn, *args) -> dict[str, Any]:
+        try:
+            p = fn(*args, source=SOURCE)
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "project": p.as_dict(),
+            "assumptions": {
+                "append_only": "project events are added, never edited",
+                "one_next_action": "setting a next action replaces the "
+                "previous one; finishing it with a next step (complete_task) "
+                "moves the project on by itself",
+            },
+        }
+
+    def create_project(
+        self, name: str, outcome: str, next_action: str
+    ) -> dict[str, Any]:
+        return self._project_write(self.projects.create, name, outcome, next_action)
+
+    def set_next_action(self, project: str, next_action: str) -> dict[str, Any]:
+        return self._project_write(self.projects.set_next_action, project, next_action)
+
+    def set_project_status(
+        self, project: str, status: str, reason: str = ""
+    ) -> dict[str, Any]:
+        return self._project_write(
+            self.projects.set_status, project, status, reason or ""
         )
 
     # --- guardrails (Phase 4) ---
