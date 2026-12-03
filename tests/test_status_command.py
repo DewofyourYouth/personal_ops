@@ -1,9 +1,7 @@
 """Tests for /status command formatting (_status_message + Agenda.get_status)."""
 
-import os
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -22,7 +20,11 @@ _status_message = AgendaHandlers._status_message
 
 @pytest.fixture
 def agenda(tmp_path):
-    return Agenda(str(tmp_path))
+    import location
+    from logs import Logs
+
+    location.init(str(tmp_path))
+    return Agenda(Logs(str(tmp_path)))
 
 
 def test_status_message_shows_all_statuses():
@@ -67,9 +69,9 @@ def test_status_message_empty_list():
 
 def test_get_status_after_mixed_marks(agenda):
     """Agenda.get_status reports done, open, and missed items together."""
-    agenda.accept_items(["A", "B", "C"])
-    agenda.mark_status(0, "done")
-    agenda.mark_status(2, "missed")
+    a, _b, c = agenda.accept_items(["A", "B", "C"])
+    agenda.mark_status(a["id"], "done")
+    agenda.mark_status(c["id"], "missed")
     result = agenda.get_status()
     assert len(result) == 3
     by_text = {i["text"]: i["status"] for i in result}

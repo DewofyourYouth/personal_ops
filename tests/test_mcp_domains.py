@@ -27,7 +27,6 @@ sys.path.insert(0, str(ROOT))
 import guardrails as gr  # noqa: E402
 import location  # noqa: E402
 from agenda import Agenda  # noqa: E402
-from agenda_queue import AgendaQueue  # noqa: E402
 from db import Database  # noqa: E402
 from domains import DomainConfigError, load_domains, parse_domains  # noqa: E402
 from logs import Logs  # noqa: E402
@@ -89,9 +88,7 @@ def queries(logs) -> OpsQueries:
 
 @pytest.fixture
 def writes(logs) -> OpsWrites:
-    return OpsWrites(
-        logs, Agenda(logs.log_dir), AgendaQueue(logs.log_dir), domains=DOMAINS
-    )
+    return OpsWrites(logs, Agenda(logs), domains=DOMAINS)
 
 
 def on(d: date) -> datetime:

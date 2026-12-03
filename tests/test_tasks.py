@@ -195,3 +195,13 @@ def test_task_store_reads_a_db_that_predates_op_columns(tmp_path):
     conn.close()
     (task,) = TaskStore(Database(str(path), read_only=True)).all()
     assert task.status == "done"
+
+
+def test_every_task_status_has_an_agenda_icon():
+    """The agenda/status renderers index STATUS_ICONS by task status; a status
+    without an icon would crash /status (dropped tasks show on the day they
+    were dropped)."""
+    from bot_constants import STATUS_ICONS
+    from tasks import TASK_STATUSES
+
+    assert set(TASK_STATUSES) <= set(STATUS_ICONS)

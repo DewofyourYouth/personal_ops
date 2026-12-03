@@ -22,7 +22,9 @@ was ALSO written there as a separate item, matched only by text. Until those
 files stop being written (commit 1b) and are migrated (1d), `match_agenda`
 pairs each agenda item with the task it came from, so a task is listed once.
 
-Pure: no Telegram, MCP or LLM imports.
+Writes go through `record` (one task_events row, JSONL first). The daily
+agenda is not stored anywhere: it is `on_agenda(task, day)` over the fold
+(see ops/agenda.py). No Telegram, MCP or LLM imports.
 """
 
 from __future__ import annotations
@@ -48,11 +50,21 @@ class Task:
     due: str | None = None
     status_note: str = ""
     status_from: str = "default"  # "event", "agenda tick" or "default"
+    status_date: str | None = None  # local date of the latest status event
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def id(self) -> str:
         return f"entry:{self.entry_id}"
+
+    @property
+    def title(self) -> str:
+        """The text without its due-date phrase ("call Rav Sudri tomorrow" →
+        "call Rav Sudri"): what the agenda shows."""
+        try:
+            return parse_due(self.text, date.fromisoformat(self.created))[1]
+        except ValueError:
+            return self.text
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -100,6 +112,7 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
             task.status = ev["status"]
             task.status_note = ev.get("note") or ""
             task.status_from = "event"
+            task.status_date = (ev.get("ts") or "")[:10] or None
         case "reschedule":
             due = fields.get("due")
             task.due = due if isinstance(due, str) else None
@@ -187,3 +200,79 @@ class TaskStore:
 
     def get(self, task_id: str) -> Task | None:
         return next((t for t in self.all() if t.id == task_id), None)
+
+
+def on_agenda(task: Task, day: date, today: date | None = None) -> bool:
+    """Whether `task` belongs on `day`'s agenda. Due that day; or still open
+    and overdue (shown late until it's resolved: nothing silently drops off);
+    or overdue and resolved that day. Undated and `someday` tasks never are."""
+    if task.due is None or task.status == "someday":
+        return False
+    d = day.isoformat()
+    if task.due == d:
+        return True
+    if task.due > d:
+        return False
+    return (task.status == "open" and day >= (today or date.today())) or (
+        task.status_date == d
+    )
+
+
+def record(
+    logs,
+    entry_id: int,
+    op: str,
+    *,
+    source: str,
+    status: str = "",
+    note: str = "",
+    fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append one task event (JSONL first, then SQLite) and return it."""
+    if op == "status" and status not in TASK_STATUSES:
+        raise ValueError(f"unknown task status {status!r}")
+    return logs.append_event(
+        "task_event",
+        {
+            "task_ref": f"entry:{entry_id}",
+            "status": status,
+            "note": note,
+            "source": source,
+            "op": op,
+            "fields": json.dumps(fields or {}, ensure_ascii=False),
+        },
+    )
+
+
+class TaskDue:
+    """Due dates for #task entries, parsed by rule (task_due.parse_due).
+
+    New entries carry the due date in `extra.due` (use `due_for` before the
+    write). An entry that only becomes a task later (a picker or review
+    confirm) gets it as a `reschedule` event via `schedule`."""
+
+    def __init__(self, logs=None) -> None:
+        self.logs = logs
+
+    @staticmethod
+    def due_for(content: str, today: date | None = None) -> date | None:
+        return parse_due(content, today or date.today())[0]
+
+    def schedule(
+        self, entry_id: int, content: str, today: date | None = None
+    ) -> date | None:
+        """Record `content`'s due date on the task. Idempotent: no event when
+        the task already has that due date. Returns the due date or None."""
+        due = self.due_for(content, today)
+        if due is None or self.logs is None:
+            return due
+        task = TaskStore(self.logs.db).get(f"entry:{entry_id}")
+        if task is not None and task.due != due.isoformat():
+            record(
+                self.logs,
+                entry_id,
+                "reschedule",
+                source="parsed",
+                fields={"due": due.isoformat()},
+            )
+        return due

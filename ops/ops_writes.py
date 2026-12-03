@@ -21,13 +21,13 @@ from typing import Any
 
 import guardrails as gr
 from agenda import Agenda
-from agenda_queue import AgendaQueue
 from domains import Domain, DomainConfigError, load_domains
 from location import current_tz
 from logs import Logs
 from ops_queries import QueryError
 from tags import TAGS
-from task_due import TaskDue, describe_due
+from task_due import describe_due
+from tasks import TaskDue
 
 SOURCE = "claude"
 
@@ -35,7 +35,6 @@ SOURCE = "claude"
 # else in the taxonomy can be written.
 WRITABLE_TAGS = tuple(t.name for t in TAGS if t.name != "habit")
 TASK_STATUSES = ("open", "done", "missed", "someday")
-AGENDA_STATUSES = ("open", "done", "missed")
 OVERRIDE_ACTIONS = ("skipped", "deferred", "replaced", "added", "done_differently")
 
 MAX_CONTENT = 4000
@@ -86,7 +85,6 @@ class OpsWrites:
         self,
         logs: Logs,
         agenda: Agenda,
-        queue: AgendaQueue,
         today: date | None = None,
         domains: dict[str, Domain] | None = None,
     ) -> None:
@@ -97,8 +95,7 @@ class OpsWrites:
         self.logs = logs
         self.db = logs.db
         self.agenda = agenda
-        self.queue = queue
-        self.task_due = TaskDue(agenda, queue)
+        self.task_due = TaskDue(logs)
         self._today = today
 
     def today(self) -> date:
@@ -174,7 +171,7 @@ class OpsWrites:
         extra: dict[str, Any] = {}
         due = None
         if tag == "task" and d == today:
-            due = self.task_due.schedule(content, today)
+            due = self.task_due.due_for(content, today)
             if due:
                 extra["due"] = due.isoformat()
         # A backdated entry is stamped at noon of that day, like the bot's /backdate.
@@ -209,17 +206,11 @@ class OpsWrites:
             return {"task_id": f"entry:{existing['id']}", "duplicate": True}
 
         if due is None:
-            due_date = self.task_due.schedule(text, today)
+            due_date = self.task_due.due_for(text, today)
         else:
             due_date = self._date(due, "due")
             if due_date < today:
                 raise WriteError(f"due {due_date} is in the past.")
-            if due_date == today:
-                new = self.agenda.accept_items([text], source=SOURCE)
-                if new:
-                    self.agenda.write_to_markdown(new)
-            else:
-                self.queue.add(text, due_date)
         extra = {"due": due_date.isoformat()} if due_date else None
         entry_id = self.logs.write("task", text, extra=extra, source=SOURCE, uid=uid)
         out: dict[str, Any] = {
@@ -233,7 +224,7 @@ class OpsWrites:
             out["scheduled"] = (
                 "on today's agenda"
                 if due_date == today
-                else f"queued; it will be sent in Telegram on {describe_due(due_date, today)} morning"
+                else f"due {describe_due(due_date, today)}; Telegram sends it as 'Due today' that morning"
             )
         return out
 
@@ -315,16 +306,14 @@ class OpsWrites:
                 "source": SOURCE,
             },
         )
+        added = self.agenda.add(clean, d, source=SOURCE)
         if d == today:
-            new = self.agenda.accept_items(clean, source=SOURCE)
-            if new:
-                self.agenda.write_to_markdown(new)
+            if added:
+                self.agenda.write_to_markdown(added)
             delivered = "added to today's agenda (visible in Telegram /agenda)"
         else:
-            for item in clean:
-                self.queue.add(item, d)
             delivered = (
-                f"queued; Telegram sends them as 'Due today' on the morning of {d}"
+                f"tasks due {d}; Telegram sends them as 'Due today' that morning"
             )
         superseded = self.db.query(
             "SELECT id FROM plans WHERE date = ? AND id < ? ORDER BY id",
@@ -409,31 +398,18 @@ class OpsWrites:
                         f"{task_id} is not an open #task entry. Get ids from list_tasks."
                     )
             case "agenda":
-                d_str, _, idx = rest.partition(":")
-                if d_str != date.today().isoformat():
-                    raise WriteError(
-                        "Only today's agenda items can be changed (they live in "
-                        "today's agenda file)."
-                    )
-                if status not in AGENDA_STATUSES:
-                    raise WriteError(
-                        f"Agenda items take {', '.join(AGENDA_STATUSES)}, not {status!r}."
-                    )
-                if not idx.isdigit() or int(idx) not in {
-                    i["id"] for i in self.agenda.get_status()
-                }:
-                    raise WriteError(
-                        f"No agenda item {task_id}. Get ids from list_tasks."
-                    )
-                self.agenda.mark_status(int(idx), status)
+                raise WriteError(
+                    "agenda:… ids are past days' agenda files, kept as history "
+                    "and read-only. Today's agenda items are tasks: use their "
+                    "entry:N id from list_tasks."
+                )
             case "backlog":
                 raise WriteError(
                     "Backlog items can't be changed from here yet; use /backlog in Telegram."
                 )
             case _:
                 raise WriteError(
-                    f"Bad task_id {task_id!r}; use an id from list_tasks "
-                    "(entry:N or agenda:YYYY-MM-DD:N)."
+                    f"Bad task_id {task_id!r}; use an id from list_tasks (entry:N)."
                 )
         record = self.logs.append_event(
             "task_event",

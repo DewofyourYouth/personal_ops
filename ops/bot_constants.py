@@ -2,6 +2,8 @@ STATUS_ICONS = {
     "open": "⌛",
     "done": "✅",
     "missed": "❌",
+    "dropped": "🗑",
+    "someday": "💤",
 }
 
 ENCOURAGEMENTS = [
@@ -30,7 +32,7 @@ HELP_SECTIONS = {
         """/plan — generate today's agenda (also daily at 06:00)
 /agenda — open items with ✅ Done / ❌ Missed buttons
 /status — day snapshot: open habits, agenda, what's left on the calendar, and a read on how it's going
-/queue — queued future agenda items
+/queue — tasks due after today
 <code>schedule for Sunday: &lt;item&gt;</code> — add to a future day
 <code>done / missed &lt;N or name&gt;</code> — mark an item
 <code>add: &lt;text&gt;</code> — add your own item
@@ -142,7 +144,7 @@ BOT_COMMANDS = [
     ("agenda", "View today's agenda"),
     ("status", "Full status snapshot (agenda + habits + calendar)"),
     ("events", "Today's calendar events"),
-    ("queue", "Queued future agenda items"),
+    ("queue", "Tasks due after today"),
     # Habits & routines
     ("habits", "Daily habits checklist"),
     ("habitcheck", "On-demand end-of-day habit check"),

@@ -14,7 +14,6 @@ import html
 from datetime import date
 
 from agenda import Agenda
-from agenda_queue import AgendaQueue
 from bot_constants import STATUS_ICONS
 from gcal import GCal
 from logs import Logs
@@ -30,7 +29,6 @@ class AgendaHandlers:
         self,
         bot: Bot,
         agenda: Agenda,
-        queue: AgendaQueue,
         gcal: GCal,
         planner: Planner,
         logs: Logs,
@@ -41,7 +39,6 @@ class AgendaHandlers:
         self.generation_enabled = generation_enabled
         self.bot = bot
         self.agenda = agenda
-        self.queue = queue
         self.gcal = gcal
         self.planner = planner
         self.logs = logs
@@ -169,7 +166,9 @@ class AgendaHandlers:
         query = update.callback_query
         action, item_id = query.data.split(":")[0], int(query.data.split(":")[1])
         status = "done" if action == "ag_done" else "missed"
-        self.agenda.mark_status(item_id, status)
+        if not self.agenda.mark_status(item_id, status):
+            await safe_answer(query, "That list is out of date — send /agenda.")
+            return
 
         await safe_answer(query, encourage() if status == "done" else "Marked missed.")
 
@@ -286,43 +285,30 @@ class AgendaHandlers:
     # --- Due tasks (independent of agenda generation) ---
 
     async def deliver_due(self, chat_id: int) -> None:
-        """Morning job: move queued items due today (or overdue) onto today's
-        agenda and send them with Done/Missed buttons. Runs whether or not
-        agenda generation is on — a task said to be due "tomorrow" must surface
-        tomorrow either way. Silent when nothing is due."""
-        due = self.queue.pop_due()
-        if not due:
+        """Morning job: send today's open agenda (tasks due today, plus overdue
+        ones marked with their old date) with Done/Missed buttons. Runs whether
+        or not agenda generation is on: a task due "tomorrow" must surface
+        tomorrow either way. Silent when nothing is open."""
+        items = self.agenda.get_open()
+        if not items:
             return
-        new_items = self.agenda.accept_items([i["text"] for i in due], source="queued")
-        if new_items:
-            self.agenda.write_to_markdown(new_items)
-        today = date.today().isoformat()
-        # Buttons only for the items listed here, matched to their agenda ids, so
-        # "✅ 2 Done" means the second line of this message.
-        open_by_text = {it["text"].strip().lower(): it for it in self.agenda.get_open()}
         lines = ["📋 <b>Due today:</b>\n"]
         rows = []
-        for item in due:
-            agenda_item = open_by_text.pop(item["text"].strip().lower(), None)
-            if agenda_item is None:
-                continue  # already resolved today, or a duplicate
-            n = len(rows) + 1
+        for n, item in enumerate(items, 1):
             late = ""
-            if item["date"] < today:
-                late = f" <i>(was due {date.fromisoformat(item['date']):%a %-d %b})</i>"
+            if item["late"]:
+                late = f" <i>(was due {date.fromisoformat(item['due']):%a %-d %b})</i>"
             lines.append(f"{n}. {html.escape(item['text'])}{late}")
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"✅ {n} Done", callback_data=f"ag_done:{agenda_item['id']}"
+                        f"✅ {n} Done", callback_data=f"ag_done:{item['id']}"
                     ),
                     InlineKeyboardButton(
-                        f"❌ {n} Missed", callback_data=f"ag_missed:{agenda_item['id']}"
+                        f"❌ {n} Missed", callback_data=f"ag_missed:{item['id']}"
                     ),
                 ]
             )
-        if not rows:
-            return
         await self.bot.send_message(
             chat_id=chat_id,
             text="\n".join(lines),
@@ -334,7 +320,7 @@ class AgendaHandlers:
 
     async def send_proposal(self, chat_id: int) -> None:
         # Shared boundary: stale scheduler calls must be silent and must not
-        # consume queued items, call the LLM/calendar, or write agenda data.
+        # call the LLM/calendar or write agenda data.
         if not self.generation_enabled:
             return
         calendar_events = ""
@@ -343,11 +329,6 @@ class AgendaHandlers:
             calendar_events = self.gcal.format_events(events)
         except Exception:
             pass  # calendar is optional — plan without it if unavailable
-
-        # inject any items queued for today
-        queued = self.queue.pop_for_today()
-        if queued:
-            self.agenda.accept_items(queued, source="queued")
 
         try:
             items = await self.agenda.generate(self.planner, calendar_events)

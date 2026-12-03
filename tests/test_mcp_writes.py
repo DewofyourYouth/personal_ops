@@ -24,7 +24,6 @@ sys.path.insert(0, str(ROOT))
 
 import location  # noqa: E402
 from agenda import Agenda  # noqa: E402
-from agenda_queue import AgendaQueue  # noqa: E402
 from db import Database  # noqa: E402
 from logs import Logs  # noqa: E402
 from ops_queries import OpsQueries  # noqa: E402
@@ -39,7 +38,7 @@ def logs(tmp_path) -> Logs:
 
 @pytest.fixture
 def writes(logs) -> OpsWrites:
-    return OpsWrites(logs, Agenda(logs.log_dir), AgendaQueue(logs.log_dir))
+    return OpsWrites(logs, Agenda(logs))
 
 
 def queries(logs) -> OpsQueries:
@@ -108,8 +107,10 @@ def test_backdated_entry_lands_on_that_day_at_noon(logs, writes):
 
 def test_task_entry_with_a_day_is_scheduled(logs, writes):
     res = writes.log_entry("task", "tomorrow bring the cups")
-    assert res["due"] == (today() + timedelta(days=1)).isoformat()
-    assert AgendaQueue(logs.log_dir).load()[0]["text"] == "bring the cups"
+    tomorrow = today() + timedelta(days=1)
+    assert res["due"] == tomorrow.isoformat()
+    [item] = Agenda(logs).items_for(tomorrow)
+    assert (item["id"], item["text"]) == (res["entry"]["id"], "bring the cups")
 
 
 # --- record_correction ---
@@ -192,7 +193,10 @@ def test_replay_recovers_events_by_uid_and_never_as_entries(logs, writes):
 
     assert len(logs.db.query("SELECT id FROM entry_events")) == 1
     assert len(logs.db.query("SELECT id FROM plans")) == 1
-    assert {r["tag"] for r in logs.db.query("SELECT tag FROM entries")} == {"note"}
+    # The plan item became a #task (plans put tasks on the agenda); the
+    # events themselves never replay as entries.
+    tags = sorted(r["tag"] for r in logs.db.query("SELECT tag FROM entries"))
+    assert tags == ["note", "task"]
 
 
 def test_replay_keeps_same_second_same_tag_entries(logs):
@@ -220,7 +224,10 @@ def test_add_task_and_status_history(logs, writes):
     res = writes.add_task("renew passport", due="tomorrow")
     task_id = res["task_id"]
     assert res["due"] == (today() + timedelta(days=1)).isoformat()
-    assert AgendaQueue(logs.log_dir).load()[0]["text"] == "renew passport"
+    upcoming = Agenda(logs).upcoming()
+    assert [(i["text"], i["date"]) for i in upcoming] == [
+        ("renew passport", res["due"])
+    ]
 
     writes.set_task_status(task_id, "done", note="did it early")
     writes.set_task_status(task_id, "open", note="form was rejected")
@@ -231,14 +238,16 @@ def test_add_task_and_status_history(logs, writes):
 
 def test_add_task_due_today_goes_on_agenda(logs, writes):
     writes.add_task("water plants", due="today")
-    assert [i["text"] for i in Agenda(logs.log_dir).get_open()] == ["water plants"]
+    assert [i["text"] for i in Agenda(logs).get_open()] == ["water plants"]
+    assert not list(Path(logs.log_dir).glob("*agenda*.json"))  # no files
 
 
 def test_set_task_status_on_todays_agenda_item(logs, writes):
-    agenda = Agenda(logs.log_dir)
-    agenda.accept_items(["deep work"], source="user")
-    item_id = agenda.get_open()[0]["id"]
-    writes.set_task_status(f"agenda:{today().isoformat()}:{item_id}", "done")
+    """Today's agenda items are tasks: their entry id takes the status, and
+    the Telegram agenda sees it (one identity)."""
+    agenda = Agenda(logs)
+    [item] = agenda.accept_items(["deep work"], source="user")
+    writes.set_task_status(f"entry:{item['id']}", "done")
     assert agenda.get_status()[0]["status"] == "done"
 
 
@@ -247,7 +256,7 @@ def test_set_task_status_on_todays_agenda_item(logs, writes):
     [
         ("backlog:ab12", "done", "Backlog items can't be changed"),
         ("entry:999", "done", "not an open #task entry"),
-        ("agenda:2020-01-01:0", "done", "Only today's agenda"),
+        ("agenda:2020-01-01:0", "done", "kept as history and read-only"),
         ("whatever", "done", "Bad task_id"),
         ("entry:1", "finished", "Use one of: open, done"),
     ],
@@ -264,16 +273,20 @@ def test_commit_plan_today_and_supersede(logs, writes):
     first = writes.commit_plan(["deep work", "gym"])
     second = writes.commit_plan(["deep work", "walk"])
     assert second["supersedes_plan_ids"] == [first["plan_id"]]
-    assert {i["text"] for i in Agenda(logs.log_dir).get_open()} == {
+    assert {i["text"] for i in Agenda(logs).get_open()} == {
         "deep work",
         "gym",
         "walk",
     }
 
 
-def test_commit_plan_future_is_queued(logs, writes):
+def test_commit_plan_future_becomes_tasks_due_that_day(logs, writes):
     writes.commit_plan(["submit grant"], day="tomorrow")
-    assert AgendaQueue(logs.log_dir).load()[0]["text"] == "submit grant"
+    [item] = Agenda(logs).upcoming()
+    assert (item["text"], item["date"]) == (
+        "submit grant",
+        (today() + timedelta(days=1)).isoformat(),
+    )
 
 
 def test_record_override_matches_the_plan(logs, writes):

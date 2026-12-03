@@ -413,11 +413,10 @@ class Logs:
 
     def read_agenda_as_text(self, d: date) -> str:
         """Return the day's agenda items with their completion status, or empty string if none."""
-        path = Path(self.log_dir) / f"{d}-agenda.json"
-        if not path.exists():
-            return ""
+        from agenda import Agenda  # local import: agenda → tasks, no cycle at load
+
         try:
-            items = json.loads(path.read_text()).get("items", [])
+            items = Agenda(self).day_history(d)
             if not items:
                 return ""
             lines = []
@@ -493,6 +492,8 @@ class Logs:
     }
 
     def compute_stats(self, days: int = 7) -> dict[str, dict]:
+        from agenda import Agenda  # local import, as in read_agenda_as_text
+
         stats = {}
         for i in range(days - 1, -1, -1):
             d = _today() - timedelta(days=i)
@@ -506,11 +507,11 @@ class Logs:
                 "responded": 0,  # reminders responded to within 15 min
             }
 
-            # Agenda completion
-            agenda_path = Path(self.log_dir) / f"{d}-agenda.json"
-            if agenda_path.exists():
+            # Agenda completion (old agenda files + tasks on that day)
+            day_items = Agenda(self).day_history(d)
+            if day_items:
                 try:
-                    items = json.loads(agenda_path.read_text()).get("items", [])
+                    items = day_items
                     resolved = [i for i in items if i["status"] in ("done", "missed")]
                     if resolved:
                         done = sum(1 for i in resolved if i["status"] == "done")

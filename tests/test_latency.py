@@ -19,17 +19,16 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "ops"))
 import latency
 import location
 from agenda import Agenda
-from agenda_queue import AgendaQueue
 from logs import Logs
 from text_router import TextRouter
 
 
 def _router(tmp_path) -> TextRouter:
     location.init(str(tmp_path))
+    logs = Logs(str(tmp_path))
     services = types.SimpleNamespace(
-        logs=Logs(str(tmp_path)),
-        agenda=Agenda(str(tmp_path)),
-        queue=AgendaQueue(str(tmp_path)),
+        logs=logs,
+        agenda=Agenda(logs),
         backlog=MagicMock(),
         reminders=MagicMock(),
         gcal=MagicMock(),

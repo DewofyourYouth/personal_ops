@@ -19,22 +19,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "ops"))
 import location
 from agenda import Agenda
-from agenda_queue import AgendaQueue
 from logs import Logs
 from reclassify_handlers import ReclassifyHandlers
 from review_handlers import ReviewHandlers, pending_review
-from task_due import TaskDue
+from tasks import TaskDue, TaskStore
 from text_router import TextRouter
 
 
 def _setup(tmp_path):
     location.init(str(tmp_path))
     logs = Logs(str(tmp_path))
-    agenda, queue = Agenda(str(tmp_path)), AgendaQueue(str(tmp_path))
+    agenda = Agenda(logs)
     services = types.SimpleNamespace(
         logs=logs,
         agenda=agenda,
-        queue=queue,
         backlog=MagicMock(),
         reminders=MagicMock(),
         gcal=MagicMock(),
@@ -47,10 +45,10 @@ def _setup(tmp_path):
         bot=AsyncMock(), services=services, shabbat=MagicMock(), allowed_user=1
     )
     rc = ReclassifyHandlers(AsyncMock(), logs, allowed_user=1)
-    rc.task_due = TaskDue(agenda, queue)
+    rc.task_due = TaskDue(logs)
     router.reclassify = rc
     review = ReviewHandlers(AsyncMock(), logs, rc, allowed_user=1)
-    return router, rc, review, logs, queue
+    return router, rc, review, logs, agenda
 
 
 def _unsure(router, tag: str):
@@ -83,10 +81,10 @@ async def test_unsure_entry_is_logged_with_guess_and_no_picker(tmp_path):
 
 @pytest.mark.asyncio
 async def test_unsure_task_waits_for_review_then_is_scheduled(tmp_path):
-    router, _, review, logs, queue = _setup(tmp_path)
+    router, _, review, logs, _agenda = _setup(tmp_path)
     _unsure(router, "task")
     await router.process_text("tomorrow bring the cups", AsyncMock())
-    assert queue.load() == []  # not scheduled on a guess
+    assert [t.due for t in TaskStore(logs.db).all()] == [None]  # not on a guess
 
     [entry] = pending_review(logs.db)
     query = MagicMock()
@@ -97,7 +95,9 @@ async def test_unsure_task_waits_for_review_then_is_scheduled(tmp_path):
     query.edit_message_text = AsyncMock()
     await review.handle_callback(types.SimpleNamespace(callback_query=query), None)
 
-    assert queue.load()[0]["date"] == (date.today() + timedelta(days=1)).isoformat()
+    [task] = TaskStore(logs.db).all()
+    assert task.due == (date.today() + timedelta(days=1)).isoformat()
+    assert task.title == "bring the cups"
     assert pending_review(logs.db) == []
     assert "Review done" in query.edit_message_text.await_args.args[0]
 

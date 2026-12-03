@@ -20,7 +20,6 @@ import location
 import text_router
 import threads as th
 from agenda import Agenda
-from agenda_queue import AgendaQueue
 from logs import Logs
 from text_router import TextRouter
 
@@ -209,8 +208,7 @@ def test_validate_split_only_accepts_verbatim_full_coverage():
 def _router(logs, tmp_path, tags):
     services = types.SimpleNamespace(
         logs=logs,
-        agenda=Agenda(str(tmp_path)),
-        queue=AgendaQueue(str(tmp_path)),
+        agenda=Agenda(logs),
         backlog=MagicMock(),
         reminders=MagicMock(),
         gcal=MagicMock(),

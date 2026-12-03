@@ -679,6 +679,34 @@ class OpsQueries:
             },
         }
 
+    def _day_agenda(self, d: date) -> list[dict[str, Any]]:
+        """The day's agenda: tasks on it (tasks.on_agenda) plus, for days
+        before the switch, the old agenda file's items."""
+        from types import SimpleNamespace
+
+        from agenda import Agenda
+
+        agenda = Agenda(
+            SimpleNamespace(db=self.db, log_dir=str(self.log_dir)), today=self.today()
+        )
+        legacy = [
+            {k: v for k, v in i.items() if k != "kind"}
+            for i in self._agenda_items(d, d)
+        ]
+        seen = {" ".join(i["text"].lower().split()) for i in legacy}
+        tasks = [
+            {
+                "id": f"entry:{i['id']}",
+                "text": i["text"],
+                "status": i["status"],
+                "due": i["due"],
+                "late": i["late"],
+            }
+            for i in agenda.items_for(d)
+            if " ".join(i["text"].lower().split()) not in seen
+        ]
+        return legacy + tasks
+
     def _agenda_items(self, start: date, end: date) -> list[dict[str, Any]]:
         out = []
         d = start
@@ -753,10 +781,7 @@ class OpsQueries:
                 else None
             ),
             "habits": habits,
-            "agenda": [
-                {k: v for k, v in i.items() if k != "kind"}
-                for i in self._agenda_items(d, d)
-            ],
+            "agenda": self._day_agenda(d),
             "assumptions": {
                 **self._base_assumptions(),
                 "entries_order": "oldest first",

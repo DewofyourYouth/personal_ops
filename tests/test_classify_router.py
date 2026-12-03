@@ -760,9 +760,11 @@ def _fake_agenda_feature():
 
 
 def _fake_queue():
+    """Stands in for Agenda.add: items for a future day become tasks due then."""
     added = []
     return types.SimpleNamespace(
-        added=added, add=lambda text, day: added.append((text, day))
+        added=added,
+        add=lambda texts, day, source="user": added.extend((t, day) for t in texts),
     )
 
 
@@ -772,13 +774,13 @@ def test_dispatch_agenda_add_commits_today_directly():
 
     r = _router_full(planner=types.SimpleNamespace(parse_agenda_for_day=parse))
     r.agenda_feature = _fake_agenda_feature()
-    r.queue = _fake_queue()
+    r.agenda = _fake_queue()
     replies = _Replies()
 
     asyncio.run(r._dispatch_agenda_add("for today I need to call the dentist", replies))
 
     assert r.agenda_feature.committed == [(["call the dentist"], "user")]
-    assert r.queue.added == []
+    assert r.agenda.added == []
     assert any("Added to today's agenda" in m for m in replies.messages)
 
 
@@ -791,7 +793,7 @@ def test_dispatch_agenda_add_queues_a_future_day():
 
     r = _router_full(planner=types.SimpleNamespace(parse_agenda_for_day=parse))
     r.agenda_feature = _fake_agenda_feature()
-    r.queue = _fake_queue()
+    r.agenda = _fake_queue()
     replies = _Replies()
 
     asyncio.run(
@@ -801,7 +803,7 @@ def test_dispatch_agenda_add_queues_a_future_day():
     )
 
     tomorrow = date.today() + timedelta(days=1)
-    assert r.queue.added == [
+    assert r.agenda.added == [
         ("prep for the interview", tomorrow),
         ("do Coursera work", tomorrow),
     ]
@@ -815,13 +817,13 @@ def test_dispatch_agenda_add_asks_for_clarification_when_nothing_concrete():
 
     r = _router_full(planner=types.SimpleNamespace(parse_agenda_for_day=parse))
     r.agenda_feature = _fake_agenda_feature()
-    r.queue = _fake_queue()
+    r.agenda = _fake_queue()
     replies = _Replies()
 
     asyncio.run(r._dispatch_agenda_add("put stuff on my agenda", replies))
 
     assert r.agenda_feature.committed == []
-    assert r.queue.added == []
+    assert r.agenda.added == []
     assert any("Not sure what to add" in m for m in replies.messages)
 
 
@@ -844,7 +846,7 @@ def test_try_dispatch_known_intent_routes_to_agenda_add():
         logs=logs,
     )
     r.agenda_feature = _fake_agenda_feature()
-    r.queue = _fake_queue()
+    r.agenda = _fake_queue()
     replies = _Replies()
     text = "don't forget I need to renew my passport, put that on tomorrow's list"
     dispatched = asyncio.run(
@@ -852,7 +854,7 @@ def test_try_dispatch_known_intent_routes_to_agenda_add():
     )
     assert dispatched
     tomorrow = date.today() + timedelta(days=1)
-    assert r.queue.added == [("renew my passport", tomorrow)]
+    assert r.agenda.added == [("renew my passport", tomorrow)]
     assert len(logs.events) == 1
     _, event_type, _, to_label, kw = logs.events[0]
     assert event_type == "dispatched"

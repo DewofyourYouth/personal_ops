@@ -43,7 +43,8 @@ from llm import (
 from location import current_tz
 from media import send_sticker
 from tags import PREFIXES
-from task_due import TaskDue, describe_due
+from task_due import describe_due
+from tasks import TaskDue
 from threads import ThreadStore
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
@@ -757,7 +758,6 @@ class TextRouter:
         self.bot = bot
         self.logs = services.logs
         self.agenda = services.agenda
-        self.queue = services.queue
         self.backlog = services.backlog
         self.reminders = services.reminders
         self.gcal = services.gcal
@@ -765,8 +765,8 @@ class TextRouter:
         self.planner = services.planner
         self.hypotheses = services.hypotheses
         self.food_registry = services.food_registry
-        # "#task … tomorrow" → queued for tomorrow's agenda (see task_due.py).
-        self.task_due = TaskDue(self.agenda, self.queue)
+        # "#task … tomorrow" → the task's due date (see tasks.TaskDue).
+        self.task_due = TaskDue(self.logs)
         # Phase 5c thread state (set by bot.py). None = no corrections-by-number
         # and no multi-item split, e.g. in tests that don't need them.
         self.threads: ThreadStore | None = None
@@ -1760,7 +1760,7 @@ class TextRouter:
                     "confidence": round(confidence or 0, 2),
                 }
                 note = " (unsure, in tonight's review)"
-            elif tag == "task" and (due := self.task_due.schedule(content)):
+            elif tag == "task" and (due := self.task_due.due_for(content)):
                 item_extra["due"] = due.isoformat()
                 note = f" 📅 due {describe_due(due, date.today())}"
             with latency.stage("write"):
@@ -2054,7 +2054,7 @@ class TextRouter:
             if parsed:
                 target = _parse_queue_date(parsed["day"])
                 if target:
-                    self.queue.add(parsed["item"], target)
+                    self.agenda.add([parsed["item"]], target, source="user")
                     await reply(
                         f"📅 Queued for {target.strftime('%A %b %d')}: {parsed['item']}"
                     )
@@ -2298,7 +2298,7 @@ class TextRouter:
                     "review": {"guess": tag, "confidence": round(confidence or 0, 2)},
                 }
             if tag == "task" and not self._is_low_confidence(confidence):
-                due = self.task_due.schedule(content)
+                due = self.task_due.due_for(content)
                 if due:
                     extra = {**(extra or {}), "due": due.isoformat()}
             with latency.stage("write"):
@@ -2577,16 +2577,14 @@ class TextRouter:
     async def _commit_or_queue_agenda_items(
         self, items: list[str], target: date, reply
     ) -> None:
-        """Land `items` on `target`'s agenda: today commits straight to the real
-        agenda (Agenda has no concept of any other day), a future day queues each
-        item via AgendaQueue — the same destination the explicit 'queue for <day>'
-        command uses, which the morning agenda proposal already pulls from."""
+        """Land `items` on `target`'s agenda: each becomes a #task due that day
+        (or moves an open task with the same text there). Today's show up in
+        /agenda at once; later ones in that morning's 'Due today'."""
         if target == date.today():
             self.agenda_feature.commit_agenda(items, source="user")
             await reply(f"🗓 Added to today's agenda: {_format_agenda_items(items)}")
         else:
-            for item in items:
-                self.queue.add(item, target)
+            self.agenda.add(items, target, source="user")
             await reply(
                 f"📅 Queued for {target.strftime('%A %b %d')}: "
                 f"{_format_agenda_items(items)}"
