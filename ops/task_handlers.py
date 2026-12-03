@@ -8,6 +8,10 @@ date has come. All writes go through tasks.TaskWriter.
 /projects lists projects with their one next action, stalled ones first
 (see ops/projects.py).
 
+/inbox triages captured items one at a time; /review (and the Sunday
+08:30 job) sends the weekly review with Today / Someday / Drop buttons on
+overdue and undated tasks (see ops/inbox.py, ops/weekly_review.py).
+
 Blocking itself is a text command (`waiting N on <who>`, handled by the text
 router) or the MCP `block_task` tool.
 """
@@ -15,11 +19,16 @@ router) or the MCP `block_task` tool.
 import html
 from datetime import date
 
+import weekly_review
+from inbox import Inbox, inbox_items
 from projects import ProjectStore
 from tasks import DEFAULT_NUDGE_DAYS, Task, TaskError, TaskStore, TaskWriter, nudges_due
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 from tg_common import safe_answer
+
+
+REVIEW_BATCH = 8  # decisions per message; deciding one shows the next
 
 
 def _since(task: Task) -> str:
@@ -34,10 +43,15 @@ class TaskHandlers:
         self.logs = logs
         self.allowed_user = allowed_user
         self.tasks = TaskWriter(logs)
+        self.inbox = Inbox(logs)
 
     def register(self, app: Application) -> None:
         app.add_handler(CommandHandler("waiting", self.cmd_waiting))
         app.add_handler(CommandHandler("projects", self.cmd_projects))
+        app.add_handler(CommandHandler("inbox", self.cmd_inbox))
+        app.add_handler(CommandHandler("review", self.cmd_review))
+        app.add_handler(CallbackQueryHandler(self.handle_inbox, pattern="^ib_"))
+        app.add_handler(CallbackQueryHandler(self.handle_review, pattern="^wr_"))
         app.add_handler(CallbackQueryHandler(self.handle_callback, pattern="^tb_"))
 
     def _blocked(self) -> list[Task]:
@@ -155,3 +169,172 @@ class TaskHandlers:
         await self.bot.send_message(
             chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard
         )
+
+    # --- inbox ---
+
+    def _inbox_message(self) -> tuple[str, InlineKeyboardMarkup | None]:
+        items = inbox_items(self.logs.db)
+        if not items:
+            return "📥 Inbox empty.", None
+        item = items[0]
+        eid = item["entry_id"]
+        text = (
+            f"📥 <b>Inbox</b> (1 of {len(items)}, captured {item['date']})\n\n"
+            f"{html.escape(item['text'])}"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📋 Task", callback_data=f"ib_task:{eid}"),
+                    InlineKeyboardButton(
+                        "💤 Someday", callback_data=f"ib_someday:{eid}"
+                    ),
+                ],
+                [
+                    InlineKeyboardButton("📝 Note", callback_data=f"ib_note:{eid}"),
+                    InlineKeyboardButton("🗑 Drop", callback_data=f"ib_drop:{eid}"),
+                ],
+            ]
+        )
+        return text, keyboard
+
+    async def cmd_inbox(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user.id != self.allowed_user:
+            return
+        text, keyboard = self._inbox_message()
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+    async def handle_inbox(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        action, _, raw_id = query.data.partition(":")
+        disposition = action.removeprefix("ib_")
+        try:
+            result = self.inbox.triage(
+                int(raw_id),
+                disposition,
+                reason="dropped in inbox triage",
+                source="telegram",
+            )
+        except (TaskError, ValueError):
+            await safe_answer(query, "Already triaged — showing the next one.")
+        else:
+            await safe_answer(
+                query, f"Now {result}." if disposition != "drop" else "Dropped."
+            )
+        text, keyboard = self._inbox_message()
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+    # --- weekly review ---
+
+    def review_summary(self) -> str:
+        r = weekly_review.build(self.logs.db, self.logs.log_dir, self.tasks.today())
+        need = r["needs_a_decision"]
+        lines = [
+            f"🗓 <b>Weekly review</b> ({r['week']['start']} → {r['week']['end']})",
+            "",
+            f"✅ Done: {r['wins']['done']['count']}"
+            + (
+                f" ({r['wins']['closed_with_next_step']} with a next step)"
+                if r["wins"]["closed_with_next_step"]
+                else ""
+            ),
+            f"🗑 Let go: {r['let_go']['dropped']['count']} dropped, "
+            f"{r['let_go']['missed']['count']} missed",
+            "",
+            "<b>Needs a decision</b>",
+            f"📥 Inbox: {need['inbox']['count']}"
+            + (" — /inbox" if need["inbox"]["count"] else ""),
+        ]
+        if need["stalled_projects"]:
+            names = ", ".join(html.escape(p["name"]) for p in need["stalled_projects"])
+            lines.append(
+                f"⚠️ Stalled projects: {names} — <i>next &lt;project&gt;: &lt;action&gt;</i>"
+            )
+        for t in need["pushed_again_and_again"]["items"]:
+            lines.append(f"🔁 Pushed {t['deferrals']}×: {html.escape(t['text'])}")
+        lines.append(
+            f"📅 Overdue: {need['overdue']['count']} · undated: {need['undated']['count']} (below)"
+        )
+        if r["waiting"]["count"]:
+            lines.append(f"⏳ Waiting: {r['waiting']['count']} — /waiting")
+        if r["legacy_backlog"]:
+            lines.append(f"📦 Old backlog: {len(r['legacy_backlog'])} — /backlog")
+        return "\n".join(lines)
+
+    def _decisions(self) -> list[Task]:
+        today = self.tasks.today().isoformat()
+        open_ = [
+            t
+            for t in TaskStore(self.logs.db).all()
+            if t.status == "open" and not t.blocked
+        ]
+        overdue = sorted(
+            (t for t in open_ if t.due and t.due < today), key=lambda t: t.due or ""
+        )
+        undated = sorted((t for t in open_ if t.due is None), key=lambda t: t.created)
+        return overdue + undated
+
+    def _decision_message(self) -> tuple[str, InlineKeyboardMarkup | None]:
+        tasks = self._decisions()
+        if not tasks:
+            return "✅ Nothing overdue or undated.", None
+        shown = tasks[:REVIEW_BATCH]
+        lines = [f"📅 <b>Overdue & undated</b> ({len(tasks)}; oldest first)", ""]
+        rows = []
+        for n, t in enumerate(shown, 1):
+            when = f"due {t.due}" if t.due else f"since {t.created}"
+            lines.append(f"{n}. {html.escape(t.title)} <i>({when})</i>")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📅 {n} Today", callback_data=f"wr_today:{t.entry_id}"
+                    ),
+                    InlineKeyboardButton(
+                        f"💤 {n}", callback_data=f"wr_someday:{t.entry_id}"
+                    ),
+                    InlineKeyboardButton(
+                        f"🗑 {n}", callback_data=f"wr_drop:{t.entry_id}"
+                    ),
+                ]
+            )
+        lines += [
+            "",
+            "<i>Or: push N to &lt;day&gt; · waiting N on &lt;who&gt; in /agenda</i>",
+        ]
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def send_review(self, chat_id: int) -> None:
+        await self.bot.send_message(
+            chat_id=chat_id, text=self.review_summary(), parse_mode="HTML"
+        )
+        text, keyboard = self._decision_message()
+        await self.bot.send_message(
+            chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard
+        )
+
+    async def cmd_review(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user.id != self.allowed_user:
+            return
+        await self.send_review(update.effective_chat.id)
+
+    async def handle_review(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        action, _, raw_id = query.data.partition(":")
+        try:
+            tid = int(raw_id)
+            match action:
+                case "wr_today":
+                    self.tasks.reschedule(tid, self.tasks.today(), source="telegram")
+                    await safe_answer(query, "On today's agenda.")
+                case "wr_someday":
+                    self.tasks.set_status(tid, "someday", source="telegram")
+                    await safe_answer(query, "Someday.")
+                case _:
+                    self.tasks.drop(
+                        tid, "let go in the weekly review", source="telegram"
+                    )
+                    await safe_answer(query, "Dropped.")
+        except (TaskError, ValueError):
+            await safe_answer(query, "Already decided.")
+        text, keyboard = self._decision_message()
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)

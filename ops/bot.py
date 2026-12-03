@@ -355,6 +355,12 @@ async def nudge_blocked():
     await task_feature.nudge_blocked(ALLOWED_USER)
 
 
+async def weekly_task_review():
+    """Sunday 08:30: the weekly review (done, let go, what needs a decision)
+    with Today / Someday / Drop buttons on overdue and undated tasks."""
+    await task_feature.send_review(ALLOWED_USER)
+
+
 async def review_batch():
     """Every evening: one message with the day's unsure classifications to
     confirm or correct (silent when there are none). Quiet on Shabbat; the
@@ -1192,6 +1198,7 @@ async def _post_init(application):
             "morning_plan": morning_plan,
             "due_tasks": due_tasks,
             "nudge_blocked": nudge_blocked,
+            "weekly_task_review": weekly_task_review,
             "review_batch": review_batch,
             "remind_upcoming": remind_upcoming,
             "check_reminders": check_reminders,

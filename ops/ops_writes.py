@@ -27,6 +27,7 @@ from logs import Logs
 from ops_queries import QueryError
 from tags import TAGS
 from task_due import describe_due
+from inbox import Inbox
 from projects import ProjectWriter
 from tasks import TaskDue, TaskError, TaskWriter
 
@@ -99,6 +100,7 @@ class OpsWrites:
         self._today = today
         self.tasks = TaskWriter(logs, today)
         self.projects = ProjectWriter(logs, today)
+        self.inbox = Inbox(logs, today)
 
     def today(self) -> date:
         return self._today or datetime.now(current_tz()).date()
@@ -516,6 +518,55 @@ class OpsWrites:
             assumption="linking the same note twice is a no-op; the note "
             "shows its current (corrected) text",
         )
+
+    # --- inbox (tasks plan, commit 6) ---
+
+    def capture(self, text: str) -> dict[str, Any]:
+        try:
+            entry_id = self.inbox.capture(_text(text, "text"), source=SOURCE)
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "entry_id": f"entry:{entry_id}",
+            "assumptions": {
+                "inbox": "captured as #inbox: not classified, not scheduled; "
+                "it waits for triage_inbox or the weekly review"
+            },
+        }
+
+    def triage_inbox(
+        self,
+        entry_id: str,
+        disposition: str,
+        due: str | None = None,
+        reason: str = "",
+        project: str = "",
+    ) -> dict[str, Any]:
+        kind, _, rest = (entry_id or "").partition(":")
+        if kind != "entry" or not rest.isdigit():
+            raise WriteError(f"Bad entry_id {entry_id!r}; expected entry:<number>.")
+        due_date = self._date(due, "due") if due else None
+        try:
+            outcome = self.inbox.triage(
+                int(rest),
+                disposition,
+                due=due_date,
+                reason=reason or "",
+                project=project or "",
+                source=SOURCE,
+            )
+        except TaskError as e:
+            raise WriteError(str(e)) from None
+        return {
+            "entry_id": entry_id,
+            "result": outcome,
+            "assumptions": {
+                "append_only": "an entry correction (tag change) or, for drop, "
+                "a retraction; the original stays in the log",
+                "due": "for task/someday/project: `due` if given, else a day "
+                "named in the text, else undated",
+            },
+        }
 
     # --- projects (tasks plan, commit 5) ---
 

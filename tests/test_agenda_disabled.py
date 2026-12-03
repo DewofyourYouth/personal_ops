@@ -30,6 +30,7 @@ JOBS = dict.fromkeys(
         "morning_plan",
         "due_tasks",  # registered even with generation off
         "nudge_blocked",
+        "weekly_task_review",
         "review_batch",
         "remind_upcoming",
         "check_reminders",

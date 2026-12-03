@@ -196,6 +196,24 @@ def build_server(
         return _call(queries.list_tasks, status=status, scope=scope, days=days)
 
     @server.tool(annotations=_READ_ONLY)
+    def get_weekly_review() -> dict[str, Any]:
+        """The weekly review: what got done, what was let go, and what needs a
+        decision (inbox, overdue, pushed again and again, undated tasks,
+        stalled projects), plus what's waiting and which projects are moving.
+
+        Go through `needs_a_decision` with the user one section at a time.
+        For each item ask which disposition fits; `dispositions` names the
+        tool for each (reschedule_task, defer_task, set_task_status someday,
+        drop_task, triage_inbox, set_next_action). Don't decide for them.
+        """
+        return _call(queries.get_weekly_review)
+
+    @server.tool(annotations=_READ_ONLY)
+    def list_inbox() -> dict[str, Any]:
+        """Captured items not yet triaged (#inbox entries), oldest first."""
+        return _call(queries.list_inbox)
+
+    @server.tool(annotations=_READ_ONLY)
     def list_projects(include_closed: bool = False) -> dict[str, Any]:
         """The user's projects, each with exactly one next action.
 
@@ -604,6 +622,46 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
             note: optional ("they replied with the quote").
         """
         return _call(writes.unblock_task, task_id, note=note)
+
+    @server.tool(annotations=_WRITE)
+    def capture(text: str) -> dict[str, Any]:
+        """Drop something in the inbox without deciding what it is yet. Use
+        when the user says "capture", "inbox" or "remind me to think about".
+        It isn't classified or scheduled; triage_inbox (or the weekly review)
+        decides later.
+
+        Args:
+            text: the thought, in the user's words.
+        """
+        return _call(writes.capture, text)
+
+    @server.tool(annotations=_WRITE)
+    def triage_inbox(
+        entry_id: str,
+        disposition: Literal["task", "someday", "note", "project", "drop"],
+        due: str | None = None,
+        reason: str = "",
+        project: str = "",
+    ) -> dict[str, Any]:
+        """Decide what an inbox item is. It leaves the inbox.
+
+        Args:
+            entry_id: "entry:N" from list_inbox.
+            disposition: task (to do), someday (keep, off the agenda), note,
+                project (becomes that project's next action), or drop.
+            due: for task/someday/project: "today", "tomorrow" or
+                YYYY-MM-DD; default a day named in the text, else undated.
+            reason: required for drop.
+            project: for disposition "project": its id or name.
+        """
+        return _call(
+            writes.triage_inbox,
+            entry_id,
+            disposition,
+            due=due,
+            reason=reason,
+            project=project,
+        )
 
     @server.tool(annotations=_WRITE)
     def create_project(name: str, outcome: str, next_action: str) -> dict[str, Any]:
