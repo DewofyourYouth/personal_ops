@@ -197,12 +197,19 @@ def test_health_is_public(env):
         (CALLBACK, True),
         ("http://localhost:53122/callback", True),  # Claude Code loopback
         ("http://127.0.0.1:9/callback", True),
+        (auth.CHATGPT_CALLBACK, True),
+        ("https://chatgpt.com/connector/oauth/cb_Ab-12_x", True),  # callback-ID mode
+        ("https://chatgpt.com/connector/oauth/a/b", False),
+        ("https://chatgpt.com/connector/oauth/abc?x=1", False),
+        ("http://chatgpt.com/connector/oauth/abc", False),
+        ("https://chatgpt.com.evil.example/connector/oauth/abc", False),
+        ("https://evil.example/connector_platform_oauth_redirect", False),
         ("https://evil.example/api/mcp/auth_callback", False),
         ("http://localhost:53122/elsewhere", False),
         ("https://localhost/callback", False),
     ],
 )
-def test_only_claude_redirects_may_register(env, uri, ok):
+def test_only_known_client_redirects_may_register(env, uri, ok):
     client, _ = env
     r = _register(client, [uri])
     assert (r.status_code == 201) is ok, r.text

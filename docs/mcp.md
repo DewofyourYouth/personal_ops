@@ -181,8 +181,9 @@ Claude.ai ──HTTPS──▶ Caddy (TLS, :443) ──HTTP, internal Docker net
 2. That document names the **authorization server** (this same server). Its
    metadata at `/.well-known/oauth-authorization-server` lists the endpoints.
 3. **Dynamic Client Registration (DCR):** Claude POSTs to `/register` and gets a
-   `client_id`. Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`)
-   or Claude Code's loopback (`http://localhost:<port>/callback`) may register.
+   `client_id`. Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`),
+   Claude Code's loopback (`http://localhost:<port>/callback`) or ChatGPT's
+   callbacks (see "Adding the connector in ChatGPT") may register.
    Registration is open, but it gives nothing on its own: every login still
    needs your password.
 4. Claude opens `/authorize` with a **PKCE** challenge: a hash of a random secret
@@ -262,6 +263,27 @@ Once added on claude.ai, it's available in the desktop and phone apps too.
 From Claude Code instead of the local stdio server:
 `claude mcp add --transport http personal-ops-remote https://ops.jacob-shore.com/mcp`
 (Claude Code uses the loopback redirect.)
+
+### Adding the connector in ChatGPT
+
+The same endpoint works in ChatGPT (web; custom MCP servers depend on your plan
+and workspace settings). ChatGPT signs in with the same DCR + PKCE flow and the
+same consent password.
+
+chatgpt.com/plugins → **+** → **Add custom MCP server**:
+- Server URL: `https://ops.jacob-shore.com/mcp`
+- Authentication: **OAuth** (dynamic registration; no client ID or secret).
+- Accept the risk warning → **Create as a plugin** → install it, then pick it
+  with `@` in a chat.
+
+Which redirect ChatGPT uses: `https://chatgpt.com/connector_platform_oauth_redirect`
+if the authorization server returns the RFC 9207 `iss` parameter on its
+redirects, otherwise `https://chatgpt.com/connector/oauth/<callback_id>`. The
+SDK doesn't send `iss`, so expect the second form. `redirect_uri_allowed`
+accepts both, with an exact host and a single path segment.
+
+ChatGPT asks you to confirm every tool not marked `readOnlyHint` (our
+`_WRITE` tools). Read tools run without asking.
 
 ### Operating it
 
