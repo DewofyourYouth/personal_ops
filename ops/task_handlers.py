@@ -63,6 +63,7 @@ class TaskHandlers:
     def register(self, app: Application) -> None:
         app.add_handler(CommandHandler("waiting", self.cmd_waiting))
         app.add_handler(CommandHandler("projects", self.cmd_projects))
+        app.add_handler(CommandHandler("content", self.cmd_content))
         app.add_handler(CommandHandler("inbox", self.cmd_inbox))
         app.add_handler(CommandHandler("review", self.cmd_review))
         app.add_handler(CallbackQueryHandler(self.handle_inbox, pattern="^ib_"))
@@ -116,7 +117,7 @@ class TaskHandlers:
         projects = [
             p
             for p in ProjectStore(self.logs.db).all()
-            if p.status in ("active", "someday")
+            if p.status in ("active", "someday") and p.kind == "project"
         ]
         if not projects:
             return (
@@ -145,6 +146,46 @@ class TaskHandlers:
             "<i>next &lt;project&gt;: &lt;action&gt; sets the next action</i>",
         ]
         return "\n".join(lines)
+
+    def content_text(self) -> str:
+        """Writing in progress, furthest along first: drafts, outlines, then
+        ideas; each with its next action and how many notes it has."""
+        pieces = [
+            p
+            for p in ProjectStore(self.logs.db).all()
+            if p.kind == "content" and p.status in ("active", "someday")
+        ]
+        if not pieces:
+            return "No content yet. Start a piece with:\nnew post <title>"
+        order = {"draft": 0, "outline": 1, "idea": 2}
+        pieces.sort(
+            key=lambda p: (p.status != "active", order.get(p.stage or "", 3), p.name)
+        )
+        icons = {"draft": "✍️", "outline": "🗂", "idea": "💡"}
+        lines = ["📝 <b>Content</b>", ""]
+        for p in pieces:
+            icon = "💤" if p.status == "someday" else icons.get(p.stage or "", "•")
+            site = f" <i>({html.escape(p.site)})</i>" if p.site else ""
+            notes = f" · {len(p.notes)} notes" if p.notes else ""
+            lines.append(
+                f"{icon} <b>{html.escape(p.name)}</b>{site} — {p.stage}{notes}"
+            )
+            na = p.next_action
+            if p.stalled:
+                lines.append("   ⚠️ needs a next action")
+            elif na and na.status == "open":
+                lines.append(f"   ▶️ {html.escape(na.title)}")
+        lines += [
+            "",
+            "<i>post &lt;name&gt;: outline | draft | published &lt;url&gt; · "
+            "post &lt;name&gt;: note &lt;text&gt; · next &lt;name&gt;: &lt;action&gt;</i>",
+        ]
+        return "\n".join(lines)
+
+    async def cmd_content(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user.id != self.allowed_user:
+            return
+        await update.message.reply_text(self.content_text(), parse_mode="HTML")
 
     async def cmd_projects(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id != self.allowed_user:

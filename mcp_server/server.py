@@ -214,18 +214,25 @@ def build_server(
         return _call(queries.list_inbox)
 
     @server.tool(annotations=_READ_ONLY)
-    def list_projects(include_closed: bool = False) -> dict[str, Any]:
-        """The user's projects, each with exactly one next action.
+    def list_projects(
+        include_closed: bool = False,
+        kind: Literal["project", "content"] | None = None,
+    ) -> dict[str, Any]:
+        """The user's projects, each with exactly one next action, and their
+        content pieces (writing: kind "content", with a stage and notes).
 
         A project is an outcome bigger than one task. Its next action is the
         one task to do next; `stalled: true` means it has none that's open
         and needs one (ask the user what the very next step is, then call
-        set_next_action). Stalled projects come first.
+        set_next_action). Stalled projects come first. A content piece moves
+        idea → outline → draft → published, and keeps its notes together.
 
         Args:
-            include_closed: also list done and dropped projects.
+            include_closed: also list done and dropped ones (published pieces
+                are done).
+            kind: only "project" or only "content"; default both.
         """
-        return _call(queries.list_projects, include_closed=include_closed)
+        return _call(queries.list_projects, include_closed=include_closed, kind=kind)
 
     @server.tool(annotations=_READ_ONLY)
     def get_directives() -> dict[str, Any]:
@@ -767,6 +774,52 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
             reason: why, in the user's words.
         """
         return _call(writes.set_project_status, project, status, reason=reason)
+
+    @server.tool(annotations=_WRITE)
+    def create_content(
+        title: str, site: str = "", next_action: str = "", outcome: str = ""
+    ) -> dict[str, Any]:
+        """Start a piece of writing (a blog post, an explainer) as an idea.
+        It keeps its notes together and moves idea → outline → draft →
+        published (set_content_stage). Use add_project_note for ideas about it.
+
+        Args:
+            title: working title ("Rav Tzadok explainer").
+            site: where it's for, if known ("dewofyouryouth", "dailyderja").
+            next_action: optional while it's an idea: text (a new task) or an
+                open task id "entry:N". From outline on, it needs one.
+            outcome: optional, what the piece should do for the reader.
+        """
+        return _call(writes.create_content, title, site, next_action, outcome)
+
+    @server.tool(annotations=_WRITE)
+    def set_content_stage(
+        content: str,
+        stage: Literal["idea", "outline", "draft", "published"],
+        url: str = "",
+    ) -> dict[str, Any]:
+        """Move a content piece to a stage. Published marks it done.
+
+        Args:
+            content: "project:<slug>" from list_projects(kind="content"), or its name.
+            stage: idea, outline, draft or published.
+            url: where it was published (with "published").
+        """
+        return _call(writes.set_content_stage, content, stage, url)
+
+    @server.tool(annotations=_WRITE)
+    def add_project_note(
+        project: str, text: str = "", note_id: int | None = None
+    ) -> dict[str, Any]:
+        """Add a note to a project or content piece: new text, or an existing
+        #note entry by id (it then shows with its current text). Give one.
+
+        Args:
+            project: "project:<slug>" or its name.
+            text: a new note, in the user's words.
+            note_id: an existing #note entry's id (from get_entries).
+        """
+        return _call(writes.add_project_note, project, text, note_id)
 
     @server.tool(annotations=_WRITE)
     def commit_plan(

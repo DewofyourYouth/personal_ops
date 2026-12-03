@@ -709,6 +709,32 @@ class OpsWrites:
             self.projects.set_status, project, status, reason or ""
         )
 
+    def create_content(
+        self, title: str, site: str = "", next_action: str = "", outcome: str = ""
+    ) -> dict[str, Any]:
+        def create(*, source: str):
+            return self.projects.create(
+                title, outcome, next_action, source=source, kind="content", site=site
+            )
+
+        return self._project_write(create)
+
+    def set_content_stage(
+        self, content: str, stage: str, url: str = ""
+    ) -> dict[str, Any]:
+        return self._project_write(self.projects.set_stage, content, stage, url or "")
+
+    def add_project_note(
+        self, project: str, text: str = "", note_id: int | None = None
+    ) -> dict[str, Any]:
+        if bool((text or "").strip()) == (note_id is not None):
+            raise WriteError(
+                "Pass either text (a new note) or note_id (an existing #note)."
+            )
+        if note_id is not None:
+            return self._project_write(self.projects.link_note, project, note_id)
+        return self._project_write(self.projects.add_note, project, text)
+
     # --- guardrails (Phase 4) ---
 
     def _domain_defs(self) -> dict[str, Domain]:

@@ -634,8 +634,12 @@ class OpsQueries:
 
     # --- list_projects ---
 
-    def list_projects(self, include_closed: bool = False) -> dict[str, Any]:
+    def list_projects(
+        self, include_closed: bool = False, kind: str | None = None
+    ) -> dict[str, Any]:
         projects = ProjectStore(self.db).all()
+        if kind:
+            projects = [p for p in projects if p.kind == kind]
         if not include_closed:
             projects = [p for p in projects if p.status in ("active", "someday")]
         projects.sort(key=lambda p: (not p.stalled, p.status != "active", p.name))
@@ -652,6 +656,11 @@ class OpsQueries:
                     "active and the next action isn't open (done, dropped, "
                     "missed, someday, or none): it needs a new next action. "
                     "A blocked next action counts as waiting, not stalled"
+                ),
+                "content": (
+                    "kind 'content' is a piece of writing with a stage (idea → "
+                    "outline → draft → published; published = done). An idea "
+                    "without a next action isn't stalled"
                 ),
                 "excluded": [] if include_closed else ["done and dropped projects"],
             },

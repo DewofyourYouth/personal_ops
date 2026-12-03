@@ -1774,7 +1774,54 @@ class TextRouter:
             r"^new\s+project[:\s]+(.+?)\s*(?:→|->|:)\s*(.+)$", text.strip(), re.I
         )
         next_m = re.match(r"^next\s+(?:for\s+)?(.+?)\s*:\s*(.+)$", text.strip(), re.I)
+        post_m = re.match(
+            r"^new\s+post[:\s]+(.+?)(?:\s*(?:→|->)\s*(.+))?$", text.strip(), re.I
+        )
+        stage_m = re.match(
+            r"^post\s+(.+?)\s*:\s*(idea|outline|draft|published)\b\s*(\S*)$",
+            text.strip(),
+            re.I,
+        )
+        pnote_m = re.match(
+            r"^post\s+(.+?)\s*:\s*note\s+(.+)$", text.strip(), re.I | re.S
+        )
         try:
+            if post_m:
+                p = self.projects.create(
+                    post_m.group(1),
+                    "",
+                    post_m.group(2) or "",
+                    source="telegram",
+                    kind="content",
+                )
+                na = f' Next: "{p.next_action.title}".' if p.next_action else ""
+                await reply(f'💡 New piece: "{p.name}" (idea).{na} /content')
+                return True
+            if stage_m:
+                p = self.projects.set_stage(
+                    stage_m.group(1),
+                    stage_m.group(2),
+                    stage_m.group(3),
+                    source="telegram",
+                )
+                if p.stage == "published":
+                    await reply(
+                        f'🎉 "{p.name}" published.{" " + p.url if p.url else ""}'
+                    )
+                else:
+                    stalled = (
+                        " It needs a next action: next <name>: <step>"
+                        if p.stalled
+                        else ""
+                    )
+                    await reply(f'📝 "{p.name}" is now at {p.stage}.{stalled}')
+                return True
+            if pnote_m:
+                p = self.projects.add_note(
+                    pnote_m.group(1), pnote_m.group(2), source="telegram"
+                )
+                await reply(f'📝 Note added to "{p.name}" ({len(p.notes)} notes).')
+                return True
             if new_m:
                 p = self.projects.create(
                     new_m.group(1), "", new_m.group(2), source="telegram"
@@ -1793,8 +1840,10 @@ class TextRouter:
                 )
                 return True
         except TaskError as e:
-            if next_m and str(e).startswith("No project matches"):
-                return False  # just a message starting with "next …:"
+            if (next_m or stage_m or pnote_m) and str(e).startswith(
+                "No project matches"
+            ):
+                return False  # just a message starting with "next …:" / "post …:"
             await reply(str(e))
             return True
         return False
