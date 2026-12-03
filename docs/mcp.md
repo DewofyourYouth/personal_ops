@@ -658,3 +658,35 @@ only appends and is safe to re-run:
 Past open agenda items that match no task, and the backlog, are reported but
 not touched. On production (2026-12-03) the only events are 3 statuses taken
 from ticks, plus a report of 152 stale planner items and 1 backlog item.
+
+## Tasks rebuild: reschedule, defer, drop, notes (commit 2)
+
+Four new task-event ops, all appended through `tasks.TaskWriter` (MCP and
+Telegram call the same methods; validation lives there, not in the model):
+
+| op | fields | effect on the task |
+|---|---|---|
+| `reschedule` | `due` (date or null) | new due date, or undated. Not counted |
+| `defer` | `due`, `reason` | "not today": a later due date, and `deferrals += 1` |
+| `status` = `dropped` | reason in `note` (required) | a decision not to do it; kept, with why |
+| `note` | `text` | a note on the task |
+| `link_note` | `entry_id` | attaches an existing #note; shown with its current text |
+
+`list_tasks` returns `deferrals` (when > 0) and `notes` on each task. A task
+that keeps getting deferred is visible as such, which the weekly review
+(commit 6) will use.
+
+MCP tools: `reschedule_task`, `defer_task` (default tomorrow), `drop_task`,
+`add_task_note`, `link_note`. `set_task_status` now accepts `dropped` (with a
+reason) and returns the task. Each result carries an `assumptions` block.
+
+Telegram, by the number in `/agenda`:
+- ⏭ button, `not today N`: defer to tomorrow;
+- `push N to sunday` (any day `parse_due` reads): defer to that day;
+- `drop N <reason>`: asks for a reason if none is given;
+- `note N <text>`: 📝 a note, in your own casing.
+
+Data flow: Telegram text or button, or an MCP tool call → `TaskWriter` →
+`record` → one `task_event` line in the day's JSONL, then the SQLite row →
+`TaskStore` folds the events → the agenda, `list_tasks` and the review all
+read that fold.

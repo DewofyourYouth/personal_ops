@@ -255,7 +255,7 @@ def test_set_task_status_on_todays_agenda_item(logs, writes):
     "task_id,status,message",
     [
         ("backlog:ab12", "done", "Backlog items can't be changed"),
-        ("entry:999", "done", "not an open #task entry"),
+        ("entry:999", "done", "is not a task"),
         ("agenda:2020-01-01:0", "done", "kept as history and read-only"),
         ("whatever", "done", "Bad task_id"),
         ("entry:1", "finished", "Use one of: open, done"),
@@ -335,6 +335,11 @@ def test_write_tools_registered_with_errors_readable(logs, writes):
         "record_correction",
         "add_task",
         "set_task_status",
+        "reschedule_task",
+        "defer_task",
+        "drop_task",
+        "add_task_note",
+        "link_note",
         "commit_plan",
         "record_override",
     }

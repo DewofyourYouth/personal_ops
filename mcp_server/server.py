@@ -456,20 +456,85 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
     @server.tool(annotations=_WRITE)
     def set_task_status(
         task_id: str,
-        status: Literal["open", "done", "missed", "someday"],
+        status: Literal["open", "done", "missed", "dropped", "someday"],
         note: str = "",
     ) -> dict[str, Any]:
         """Record a task's new status. Earlier statuses stay in its history.
 
         Args:
-            task_id: an id from list_tasks. "entry:N" (a #task entry) takes any
-                status. "agenda:YYYY-MM-DD:N" works only for today's agenda and
-                takes open, done or missed; it also updates the item Telegram
-                shows. Backlog items can't be changed here.
-            status: open, done, missed or someday.
-            note: optional context ("done early", "blocked on X").
+            task_id: an "entry:N" id from list_tasks (today's agenda items are
+                tasks too). agenda:… ids are read-only history; backlog items
+                can't be changed here.
+            status: open, done, missed, dropped or someday. dropped needs a
+                reason in `note` (prefer drop_task).
+            note: optional context ("done early").
+
+        Returns the task after the change and an `assumptions` block.
         """
         return _call(writes.set_task_status, task_id, status, note=note)
+
+    @server.tool(annotations=_WRITE)
+    def reschedule_task(task_id: str, due: str | None) -> dict[str, Any]:
+        """Set or clear an open task's due date.
+
+        Use when the user gives the task a new date ("move X to the 15th"). For
+        "not today" / "push it" use defer_task instead, which is counted.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            due: "today", "tomorrow", YYYY-MM-DD, or null to make it undated
+                (off the agenda until it gets a date again).
+        """
+        return _call(writes.reschedule_task, task_id, due)
+
+    @server.tool(annotations=_WRITE)
+    def defer_task(
+        task_id: str, until: str | None = None, reason: str = ""
+    ) -> dict[str, Any]:
+        """Push an open task off today: "not today", "do it Sunday".
+
+        Every defer is counted (the task's `deferrals`), so a task that keeps
+        getting pushed shows up as such in list_tasks and the weekly review.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            until: "tomorrow" (the default) or YYYY-MM-DD; must be after today.
+            reason: optional, in the user's words ("waiting for the form").
+        """
+        return _call(writes.defer_task, task_id, until=until, reason=reason)
+
+    @server.tool(annotations=_WRITE)
+    def drop_task(task_id: str, reason: str) -> dict[str, Any]:
+        """Decide not to do a task. Nothing is deleted: the task gets status
+        "dropped" with the reason, and stays in its history.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            reason: required, a few words on why ("no longer relevant").
+        """
+        return _call(writes.drop_task, task_id, reason)
+
+    @server.tool(annotations=_WRITE)
+    def add_task_note(task_id: str, text: str) -> dict[str, Any]:
+        """Write a note on a task (context, progress, what's next). Notes come
+        back with the task wherever it is listed.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            text: the note, up to 4000 characters.
+        """
+        return _call(writes.add_task_note, task_id, text)
+
+    @server.tool(annotations=_WRITE)
+    def link_note(task_id: str, note_id: str) -> dict[str, Any]:
+        """Attach an existing #note entry to a task, so it's listed with the
+        task. The note itself is unchanged.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            note_id: "entry:N" of a #note (from get_entries with tag "note").
+        """
+        return _call(writes.link_note, task_id, note_id)
 
     @server.tool(annotations=_WRITE)
     def commit_plan(

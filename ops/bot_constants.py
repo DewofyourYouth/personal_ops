@@ -30,11 +30,14 @@ HELP_SECTIONS = {
     "planning": (
         "📅 Planning & Agenda",
         """/plan — generate today's agenda (also daily at 06:00)
-/agenda — open items with ✅ Done / ❌ Missed buttons
+/agenda — open items with ✅ Done / ❌ Missed / ⏭ not today buttons
 /status — day snapshot: open habits, agenda, what's left on the calendar, and a read on how it's going
 /queue — tasks due after today
 <code>schedule for Sunday: &lt;item&gt;</code> — add to a future day
 <code>done / missed &lt;N or name&gt;</code> — mark an item
+<code>not today &lt;N&gt;</code> / <code>push &lt;N&gt; to sunday</code> — move it later (counted)
+<code>drop &lt;N&gt; &lt;reason&gt;</code> — decide not to do it
+<code>note &lt;N&gt; &lt;text&gt;</code> — 📝 add a note to it
 <code>add: &lt;text&gt;</code> — add your own item
 <code>edit &lt;N&gt; &lt;new text&gt;</code> — edit an item""",
     ),

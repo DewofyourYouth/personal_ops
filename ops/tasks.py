@@ -12,10 +12,17 @@ Ops (the `op` column; `fields` is JSON). Rows written before ops existed have
 op='status' and carry the status in the `status` column.
 
     status      the `status` column: open | done | missed | dropped | someday
-    reschedule  {"due": "YYYY-MM-DD" | null}
+                (dropped needs a reason, kept in `note`)
+    reschedule  {"due": "YYYY-MM-DD" | null}   set or clear the due date
+    defer       {"due": "YYYY-MM-DD", "reason": str}   "not today": a later due
+                date that is also counted (Task.deferrals), so a task pushed
+                again and again is visible as such
+    note        {"text": str}            a note written on the task itself
+    link_note   {"entry_id": int}        an existing #note entry attached
 
-Later commits add ops here (defer, block, note, …); an op this code doesn't
-know is skipped, so an old reader never misreads a newer log.
+An op this code doesn't know is skipped, so an old reader never misreads a
+newer log. `TaskWriter` validates and writes all of these; MCP and Telegram
+both go through it.
 
 Agenda files (`YYYY-MM-DD-agenda.json`) predate this: a #task with a due date
 was ALSO written there as a separate item, matched only by text. Until those
@@ -31,13 +38,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any
 
+from location import current_tz
 from task_due import parse_due
 
 TASK_STATUSES = ("open", "done", "missed", "dropped", "someday")
-KNOWN_OPS = ("status", "reschedule")
+KNOWN_OPS = ("status", "reschedule", "defer", "note", "link_note")
 
 
 @dataclass
@@ -51,6 +59,8 @@ class Task:
     status_note: str = ""
     status_from: str = "default"  # "event", "agenda tick" or "default"
     status_date: str | None = None  # local date of the latest status event
+    deferrals: int = 0  # how many times it was pushed with `defer`
+    notes: list[dict[str, Any]] = field(default_factory=list)  # {ts, text[, entry_id]}
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -80,6 +90,10 @@ class Task:
             out["status_note"] = self.status_note
         if self.status_from == "agenda tick":
             out["status_from"] = "agenda tick"
+        if self.deferrals:
+            out["deferrals"] = self.deferrals
+        if self.notes:
+            out["notes"] = self.notes
         return out
 
 
@@ -116,6 +130,17 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
         case "reschedule":
             due = fields.get("due")
             task.due = due if isinstance(due, str) else None
+        case "defer":
+            due = fields.get("due")
+            task.due = due if isinstance(due, str) else task.due
+            task.deferrals += 1
+        case "note":
+            task.notes.append({"ts": ev["ts"], "text": fields.get("text", "")})
+        case "link_note":
+            # text filled in by TaskStore, which can read the linked entry
+            task.notes.append(
+                {"ts": ev["ts"], "entry_id": fields.get("entry_id"), "text": ""}
+            )
         case _:
             return
     task.events.append({"op": op, "ts": ev["ts"], **fields})
@@ -196,7 +221,20 @@ class TaskStore:
         return [r for r in self.db.effective_entries(rows) if r["tag"] == "task"]
 
     def all(self) -> list[Task]:
-        return fold(self._entries(), self._events())
+        tasks = fold(self._entries(), self._events())
+        self._fill_linked_notes(tasks)
+        return tasks
+
+    def _fill_linked_notes(self, tasks: list[Task]) -> None:
+        """Give each linked note the linked entry's current (corrected) text."""
+        linked = [n for t in tasks for n in t.notes if n.get("entry_id")]
+        if not linked:
+            return
+        ids = sorted({int(n["entry_id"]) for n in linked})
+        rows = [r for i in ids if (r := self.db.raw_entry_by_id(i)) is not None]
+        text = {e["id"]: e["content"] for e in self.db.effective_entries(rows)}
+        for n in linked:
+            n["text"] = text.get(int(n["entry_id"]), "(note retracted)")
 
     def get(self, task_id: str) -> Task | None:
         return next((t for t in self.all() if t.id == task_id), None)
@@ -242,6 +280,111 @@ def record(
             "fields": json.dumps(fields or {}, ensure_ascii=False),
         },
     )
+
+
+class TaskError(ValueError):
+    """A task write that can't be done as asked; the message says why."""
+
+
+class TaskWriter:
+    """The one place task changes are validated and written (MCP and Telegram
+    both call it). Every method appends one task event and returns the task
+    as it is afterwards. `today` pins the date for tests."""
+
+    def __init__(self, logs, today: date | None = None) -> None:
+        self.logs = logs
+        self._today = today
+
+    def today(self) -> date:
+        return self._today or datetime.now(current_tz()).date()
+
+    def get(self, task_id: str | int) -> Task:
+        tid = f"entry:{task_id}" if isinstance(task_id, int) else task_id
+        task = TaskStore(self.logs.db).get(tid)
+        if task is None:
+            raise TaskError(f"{tid} is not a task. Get ids from list_tasks.")
+        return task
+
+    def _open(self, task_id: str | int) -> Task:
+        task = self.get(task_id)
+        if task.status != "open":
+            raise TaskError(f"{task.id} is {task.status}, not open; set it open first.")
+        return task
+
+    def _write(self, task: Task, op: str, source: str, **kw) -> Task:
+        record(self.logs, task.entry_id, op, source=source, **kw)
+        return self.get(task.entry_id)
+
+    def set_status(
+        self, task_id: str | int, status: str, note: str = "", *, source: str
+    ) -> Task:
+        if status not in TASK_STATUSES:
+            raise TaskError(
+                f"Unknown status {status!r}. Use one of: {', '.join(TASK_STATUSES)}."
+            )
+        if status == "dropped":
+            return self.drop(task_id, note, source=source)
+        task = self.get(task_id)
+        return self._write(task, "status", source, status=status, note=note[:500])
+
+    def reschedule(self, task_id: str | int, due: date | None, *, source: str) -> Task:
+        """Set the due date (None = undated). Not counted as a deferral."""
+        task = self._open(task_id)
+        return self._write(
+            task, "reschedule", source, fields={"due": due and due.isoformat()}
+        )
+
+    def defer(
+        self,
+        task_id: str | int,
+        until: date | None = None,
+        reason: str = "",
+        *,
+        source: str,
+    ) -> Task:
+        """ "Not today": move it to `until` (default tomorrow) and count it."""
+        task = self._open(task_id)
+        until = until or self.today() + timedelta(days=1)
+        if until <= self.today():
+            raise TaskError(f"Defer to a later day than today; got {until}.")
+        return self._write(
+            task,
+            "defer",
+            source,
+            fields={"due": until.isoformat(), "reason": reason.strip()[:500]},
+        )
+
+    def drop(self, task_id: str | int, reason: str, *, source: str) -> Task:
+        """Decide not to do it. The reason is required: a drop is a decision,
+        and the weekly review shows why."""
+        reason = (reason or "").strip()
+        if len(reason) < 3:
+            raise TaskError("Dropping needs a reason (a few words: why not do it?).")
+        task = self.get(task_id)
+        if task.status == "dropped":
+            return task
+        return self._write(task, "status", source, status="dropped", note=reason[:500])
+
+    def add_note(self, task_id: str | int, text: str, *, source: str) -> Task:
+        text = (text or "").strip()
+        if not text:
+            raise TaskError("The note is empty.")
+        if len(text) > 4000:
+            raise TaskError(f"The note is {len(text)} characters; the maximum is 4000.")
+        return self._write(self.get(task_id), "note", source, fields={"text": text})
+
+    def link_note(self, task_id: str | int, note_entry_id: int, *, source: str) -> Task:
+        """Attach an existing #note entry. Linking the same note twice is a no-op."""
+        task = self.get(task_id)
+        row = self.logs.db.raw_entry_by_id(note_entry_id)
+        eff = self.logs.db.effective_entries([row]) if row is not None else []
+        if not eff or eff[0]["tag"] != "note":
+            raise TaskError(f"entry:{note_entry_id} is not a #note entry.")
+        if any(n.get("entry_id") == note_entry_id for n in task.notes):
+            return task
+        return self._write(
+            task, "link_note", source, fields={"entry_id": note_entry_id}
+        )
 
 
 class TaskDue:
