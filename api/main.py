@@ -27,6 +27,10 @@ class MetricInput(BaseModel):
     value: float
     unit: str = Field(default="", max_length=16)
     recorded_at: datetime | None = None
+    # The device that counted it ("iphone", "mi_fitness"). Send one reading per
+    # device rather than a sum across devices: they count the same steps, and
+    # the day's value is the largest device total.
+    source: str = Field(default="", pattern=r"^([a-z][a-z0-9_]{0,31})?$")
 
     @field_validator("value")
     @classmethod
@@ -89,10 +93,16 @@ def create_app(
             else datetime.now(current_tz())
         )
         ts = when.isoformat(timespec="seconds")
-        duplicate = log_store.db.metric_exists(ts, metric.key)
+        duplicate = log_store.db.metric_exists(ts, metric.key, metric.source)
         if not duplicate:
             try:
-                log_store.write_metric(metric.key, metric.value, metric.unit, when=when)
+                log_store.write_metric(
+                    metric.key,
+                    metric.value,
+                    metric.unit,
+                    when=when,
+                    source=metric.source,
+                )
             except Exception as exc:
                 raise HTTPException(
                     status_code=500,
@@ -117,6 +127,7 @@ def create_app(
                 "value": metric.value,
                 "unit": metric.unit,
                 "recorded_at": ts,
+                "source": metric.source,
             },
             "duplicate": duplicate,
             "habitify_synced": habitify_synced,

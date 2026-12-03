@@ -57,7 +57,9 @@ def test_weight_is_logged_at_apple_health_sample_time():
     assert response.json()["duplicate"] is False
     when = logs.write_metric.call_args.kwargs["when"]
     assert when == datetime(2026, 8, 28, 5, 42, 10, tzinfo=ZoneInfo("Asia/Jerusalem"))
-    logs.write_metric.assert_called_once_with("weight", 91.2, "kg", when=when)
+    logs.write_metric.assert_called_once_with(
+        "weight", 91.2, "kg", when=when, source=""
+    )
 
 
 def test_retry_of_same_sample_is_idempotent():
@@ -176,3 +178,67 @@ def test_shortcut_float_noise_is_rounded_to_two_decimals():
         )
     assert response.status_code == 200
     assert logs.write_metric.call_args.args[1] == 90.6
+
+
+def test_steps_from_two_devices_never_add_up(tmp_path):
+    """Regression (2026-12-02): the Shortcut summed iPhone + Mi Fitness samples
+    and sent 15,468 for an 11,471-step day. Each device now posts its own total
+    with `source`; both rows are kept (same timestamp is not a duplicate) and
+    every daily reader takes the larger one. JSONL replay keeps both too."""
+    logs = Logs(str(tmp_path))
+    client, _ = _client(logs=logs)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    at = "2026-12-02T23:50:00+02:00"
+    with client:
+        for source, value in (("iphone", 9120), ("mi_fitness", 11471)):
+            r = client.post(
+                "/metrics",
+                json={
+                    "key": "steps",
+                    "value": value,
+                    "recorded_at": at,
+                    "source": source,
+                },
+                headers=headers,
+            )
+            assert r.json()["duplicate"] is False
+        again = client.post(
+            "/metrics",
+            json={
+                "key": "steps",
+                "value": 11471,
+                "recorded_at": at,
+                "source": "mi_fitness",
+            },
+            headers=headers,
+        )
+    assert again.json()["duplicate"] is True
+
+    from datetime import date
+
+    rows = logs.db.metrics_max_per_day(date(2026, 12, 2), date(2026, 12, 2), "steps")
+    assert [r["value"] for r in rows] == [11471]
+
+    # Recovery: a fresh DB replayed from the JSONL gets both device rows back.
+    fresh = tmp_path / "replay"
+    fresh.mkdir()
+    for f in tmp_path.glob("*.jsonl"):
+        (fresh / f.name).write_text(f.read_text())
+    replayed = Logs(str(fresh))
+    replayed.sync_jsonl_to_db()
+    sources = sorted(
+        r["source"] for r in replayed.db.query("SELECT source FROM metrics")
+    )
+    assert sources == ["iphone", "mi_fitness"]
+
+
+def test_unknown_source_format_is_rejected():
+    client, logs = _client()
+    with client:
+        r = client.post(
+            "/metrics",
+            json={"key": "steps", "value": 10, "source": "iPhone 15!"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert r.status_code == 422
+    logs.write_metric.assert_not_called()

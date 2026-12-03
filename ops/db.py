@@ -348,6 +348,14 @@ class Database:
         # Migration: label_events.call_site — generalizes the table beyond the
         # classifier (see _CREATE_LABEL_EVENTS). Existing rows are all classifier
         # events, hence the default.
+        # Migration: metrics.source — which device a reading came from (e.g.
+        # "iphone", "mi_fitness"). Two devices count the same steps, so their
+        # readings are kept apart and a day takes the larger total, never the sum.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(metrics)")}
+        if "source" not in cols:
+            conn.execute(
+                "ALTER TABLE metrics ADD COLUMN source TEXT NOT NULL DEFAULT ''"
+            )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(label_events)")}
         if "call_site" not in cols:
             conn.execute(
@@ -617,20 +625,28 @@ class Database:
         )
 
     def insert_metric(
-        self, ts: str, date_str: str, key: str, value: str, unit: str = ""
+        self,
+        ts: str,
+        date_str: str,
+        key: str,
+        value: str,
+        unit: str = "",
+        source: str = "",
     ):
         self._conn().execute(
-            "INSERT INTO metrics (ts, date, key, value, unit) VALUES (?, ?, ?, ?, ?)",
-            (ts, date_str, key, value, unit),
+            "INSERT INTO metrics (ts, date, key, value, unit, source) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (ts, date_str, key, value, unit, source),
         )
         self._conn().commit()
 
-    def metric_exists(self, ts: str, key: str) -> bool:
-        """Whether this exact source reading was already ingested."""
+    def metric_exists(self, ts: str, key: str, source: str = "") -> bool:
+        """Whether this exact reading (time, key, device) was already ingested."""
         return (
             self._conn()
             .execute(
-                "SELECT 1 FROM metrics WHERE ts = ? AND key = ? LIMIT 1", (ts, key)
+                "SELECT 1 FROM metrics WHERE ts = ? AND key = ? AND source = ? LIMIT 1",
+                (ts, key, source),
             )
             .fetchone()
             is not None
@@ -689,11 +705,11 @@ class Database:
             .fetchall()
         )
 
-    def existing_metric_keys(self) -> set[tuple[str, str]]:
-        """Set of (ts, key) already in metrics — used to dedup JSONL recovery."""
+    def existing_metric_keys(self) -> set[tuple[str, str, str]]:
+        """Set of (ts, key, source) already in metrics — dedups JSONL recovery."""
         return {
-            (r["ts"], r["key"])
-            for r in self._conn().execute("SELECT ts, key FROM metrics")
+            (r["ts"], r["key"], r["source"])
+            for r in self._conn().execute("SELECT ts, key, source FROM metrics")
         }
 
     def entry_by_uid(self, uid: str) -> sqlite3.Row | None:

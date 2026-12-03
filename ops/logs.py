@@ -173,6 +173,7 @@ class Logs:
                     extra.get("key", ""),
                     str(extra.get("value", "")),
                     extra.get("unit", ""),
+                    extra.get("source", ""),
                 )
                 return None
             # Non-metric extras (e.g. a voice note's affect_features) ride on the
@@ -209,14 +210,20 @@ class Logs:
         return record
 
     def write_metric(
-        self, key: str, value, unit: str = "", when: datetime | None = None
+        self,
+        key: str,
+        value,
+        unit: str = "",
+        when: datetime | None = None,
+        source: str = "",
     ):
-        self.write(
-            "metric",
-            f"{key} {value}{unit}",
-            extra={"key": key, "value": value, "unit": unit},
-            when=when,
-        )
+        """`source` names the device ("iphone", "mi_fitness"); readings from
+        different devices are stored side by side, and daily readers take the
+        max, so overlapping devices never add up."""
+        extra = {"key": key, "value": value, "unit": unit}
+        if source:
+            extra["source"] = source
+        self.write("metric", f"{key} {value}{unit}", extra=extra, when=when)
 
     def log_label_event(
         self,
@@ -336,7 +343,7 @@ class Logs:
                     continue
                 date_str = ts[:10]
                 if tag == "metric" and e.get("key"):
-                    k = (ts, e["key"])
+                    k = (ts, e["key"], e.get("source", ""))
                     if k in have_metrics:
                         continue
                     self.db.insert_metric(
@@ -345,6 +352,7 @@ class Logs:
                         e["key"],
                         str(e.get("value", "")),
                         e.get("unit", ""),
+                        e.get("source", ""),
                     )
                     have_metrics.add(k)
                     inserted += 1
