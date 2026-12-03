@@ -172,6 +172,7 @@ Claude.ai ──HTTPS──▶ Caddy (TLS, :443) ──HTTP, internal Docker net
                        /token /revoke
                        /consent              your password page (ours)
                        /health               liveness (public)
+                       /icon.png             server icon, advertised in serverInfo (public)
 ```
 
 ### How the connector signs in

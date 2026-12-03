@@ -46,15 +46,19 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 from starlette.applications import Starlette  # noqa: E402
 from starlette.requests import Request  # noqa: E402
-from starlette.responses import JSONResponse  # noqa: E402
+from starlette.responses import FileResponse, JSONResponse  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
-from mcp.types import ToolAnnotations  # noqa: E402
+from mcp.types import Icon, ToolAnnotations  # noqa: E402
 
 import location  # noqa: E402
 from db import Database  # noqa: E402
 from mcp_server.auth import SCOPE, AuthStore, OpsAuthProvider  # noqa: E402
 from ops_queries import OpsQueries, QueryError  # noqa: E402
 from ops_writes import OpsWrites  # noqa: E402
+
+# The jacob-shore.com avatar, served from this host (clients may only trust
+# icons from the server's own origin) and advertised in the server's info.
+ICON_PATH = Path(__file__).parent / "static" / "icon.png"
 
 INSTRUCTIONS = """\
 Personal Ops is one person's log: entries (tagged notes, tasks, food, check-ins),
@@ -107,8 +111,12 @@ def build_server(
     server: /mcp requires a bearer token and the OAuth endpoints plus the consent
     page are mounted next to it. Without it (stdio), there is no auth."""
     auth = None
+    icons = None
     if auth_provider is not None:
         issuer = auth_provider.issuer_url
+        icons = [
+            Icon(src=f"{issuer}/icon.png", mime_type="image/png", sizes=["180x180"])
+        ]
         auth = AuthSettings(
             issuer_url=issuer,
             # Must equal the URL the user types into Claude, path included.
@@ -128,6 +136,7 @@ def build_server(
         + (WRITE_INSTRUCTIONS if writes else "These tools are read-only.\n"),
         auth=auth,
         auth_server_provider=auth_provider,
+        icons=icons,
     )
     if auth_provider is not None:
         server.custom_route("/consent", methods=["GET", "POST"])(
@@ -137,6 +146,10 @@ def build_server(
     @server.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})
+
+    @server.custom_route("/icon.png", methods=["GET"])
+    async def icon(_: Request) -> FileResponse:
+        return FileResponse(ICON_PATH, media_type="image/png")
 
     @server.tool(annotations=_READ_ONLY)
     def get_state(date: str = "today") -> dict[str, Any]:
