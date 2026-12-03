@@ -170,15 +170,18 @@ def build_server(
 
     @server.tool(annotations=_READ_ONLY)
     def list_tasks(
-        status: Literal["open", "done", "missed", "someday"] | None = None,
+        status: Literal["open", "done", "missed", "dropped", "someday"] | None = None,
         scope: Literal["tasks", "all"] = "tasks",
         days: int = 30,
     ) -> dict[str, Any]:
         """Tasks from the last `days` days (1–365, including today), oldest first.
 
         Sources: #task log entries (kind "task_entry"; status is the latest
-        set_task_status call, "open" if none; "due" when the task named a day),
-        and daily agenda items (kind "agenda_item"; status open, done or missed). With scope="all", backlog
+        status event, "open" if none; "due" when the task has a due date), and
+        daily agenda items (kind "agenda_item"; status open, done or missed).
+        An agenda item copied from a #task is listed once, as the task; if the
+        task never got a status event, the agenda tick supplies it
+        (status_from="agenda tick"). With scope="all", backlog
         items (kind "backlog_item", status "someday", no date window) are added.
         Weekly goals are never included.
 

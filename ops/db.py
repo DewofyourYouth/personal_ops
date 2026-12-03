@@ -181,8 +181,10 @@ CREATE TABLE IF NOT EXISTS plan_overrides (
 CREATE INDEX IF NOT EXISTS idx_plan_overrides_plan ON plan_overrides(plan_id);
 """
 
-# Status changes for #task entries ("entry:<id>"). The current status of a task
-# is its latest event; with no events it is "open".
+# Everything that happens to a #task entry ("entry:<id>"): status changes,
+# reschedules, and later ops (see ops/tasks.py, which folds them in order).
+# `op` names the change and `fields` carries its data as JSON; `status` is only
+# set by op='status' rows (the original, and still the default, kind of row).
 _CREATE_TASK_EVENTS = """
 CREATE TABLE IF NOT EXISTS task_events (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,7 +193,9 @@ CREATE TABLE IF NOT EXISTS task_events (
     task_ref TEXT NOT NULL,
     status   TEXT NOT NULL,
     note     TEXT NOT NULL DEFAULT '',
-    source   TEXT NOT NULL
+    source   TEXT NOT NULL,
+    op       TEXT NOT NULL DEFAULT 'status',
+    fields   TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_task_events_ref ON task_events(task_ref);
 """
@@ -261,12 +265,18 @@ EVENT_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "task_event": (
         "task_events",
-        ("uid", "ts", "task_ref", "status", "note", "source"),
+        ("uid", "ts", "task_ref", "status", "note", "source", "op", "fields"),
     ),
     "guardrail_event": (
         "guardrail_events",
         ("uid", "ts", "guardrail_id", "op", "rule", "statement", "reason", "source"),
     ),
+}
+
+# Columns added to an event table after JSONL lines were already written: a
+# line without them replays with these values.
+EVENT_DEFAULTS: dict[str, dict[str, str]] = {
+    "task_event": {"op": "status", "fields": "{}"},
 }
 
 
@@ -355,6 +365,17 @@ class Database:
         if "source" not in cols:
             conn.execute(
                 "ALTER TABLE metrics ADD COLUMN source TEXT NOT NULL DEFAULT ''"
+            )
+        # Migration: task_events.op / .fields — the general task event shape
+        # (ops/tasks.py). Rows from before it are status changes.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(task_events)")}
+        if "op" not in cols:
+            conn.execute(
+                "ALTER TABLE task_events ADD COLUMN op TEXT NOT NULL DEFAULT 'status'"
+            )
+        if "fields" not in cols:
+            conn.execute(
+                "ALTER TABLE task_events ADD COLUMN fields TEXT NOT NULL DEFAULT '{}'"
             )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(label_events)")}
         if "call_site" not in cols:
@@ -730,6 +751,7 @@ class Database:
         """Insert one event row. `kind` is an EVENT_TABLES key; `record` must
         carry every column listed there. Returns the row id."""
         table, cols = EVENT_TABLES[kind]
+        record = EVENT_DEFAULTS.get(kind, {}) | record
         cur = self._conn().execute(
             f"INSERT INTO {table} ({', '.join(cols)}) "
             f"VALUES ({', '.join('?' * len(cols))})",

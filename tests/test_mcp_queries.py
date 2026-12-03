@@ -181,7 +181,7 @@ def test_list_tasks_merges_task_entries_and_agenda(logs):
         "clean the office",
     }
     assert any(t["kind"] == "backlog_item" for t in q.list_tasks(scope="all")["tasks"])
-    with pytest.raises(QueryError, match="open, done, missed, someday"):
+    with pytest.raises(QueryError, match="open, done, missed, dropped, someday"):
         q.list_tasks(status="pending")
 
 

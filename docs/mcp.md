@@ -588,3 +588,28 @@ remove, so the first step is measuring.
   `llm.py` (`_FAST_MODEL`).
 - **Not covered:** moving an entry to another date. "The first one was
   yesterday" can only change its text.
+
+## Tasks rebuild: one task identity (commit 1a)
+
+A task is a `#task` entry; its id is `entry:<id>`. Everything that happens to it
+afterwards is an append-only row in `task_events`, and `ops/tasks.py` replays
+those rows in order to get the task's current state:
+
+```
+#task entry (text, created date, extra.due)
+  + task_events by id (op = status | reschedule | …, fields = JSON)
+  ──fold──► Task(status, due, …)
+```
+
+- `task_events` gained `op` (default `status`) and `fields` (default `{}`).
+  Older rows and older JSONL lines replay as status changes (`EVENT_DEFAULTS`).
+- An op the reader doesn't know is skipped, so new kinds of event can be added
+  one at a time without breaking older code.
+- `list_tasks` reads the replay. An agenda item copied from a `#task` (same text,
+  date phrase removed, agenda day on or after the task) is listed once, as the
+  task. If the task has no status event, the agenda tick stands in
+  (`status_from: "agenda tick"`). `assumptions.agenda_copies_merged` counts them.
+- On production data: 16 duplicate copies were merged, and 3 tasks took "done"
+  from an agenda tick.
+- New status `dropped` (dropped on purpose, unlike `missed`); writers come in
+  the defer/drop commit.
