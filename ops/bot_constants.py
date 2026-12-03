@@ -38,6 +38,8 @@ HELP_SECTIONS = {
 <code>not today &lt;N&gt;</code> / <code>push &lt;N&gt; to sunday</code> — move it later (counted)
 <code>drop &lt;N&gt; &lt;reason&gt;</code> — decide not to do it
 <code>note &lt;N&gt; &lt;text&gt;</code> — 📝 add a note to it
+<code>waiting &lt;N&gt; on &lt;who/what&gt;</code> — blocked: off the agenda, nudged in 3 days
+/waiting — blocked tasks, with 🔓 Unblock (top of today) / ⏰ ask again later
 <code>add: &lt;text&gt;</code> — add your own item
 <code>edit &lt;N&gt; &lt;new text&gt;</code> — edit an item""",
     ),
@@ -148,6 +150,7 @@ BOT_COMMANDS = [
     ("status", "Full status snapshot (agenda + habits + calendar)"),
     ("events", "Today's calendar events"),
     ("queue", "Tasks due after today"),
+    ("waiting", "Tasks waiting on someone or something"),
     # Habits & routines
     ("habits", "Daily habits checklist"),
     ("habitcheck", "On-demand end-of-day habit check"),

@@ -454,6 +454,27 @@ class OpsWrites:
     def add_task_note(self, task_id: str, text: str) -> dict[str, Any]:
         return self._task_write(self.tasks.add_note, task_id, text)
 
+    def block_task(
+        self, task_id: str, waiting_on: str, nudge_after: str | None = None
+    ) -> dict[str, Any]:
+        nudge = self._date(nudge_after, "nudge_after") if nudge_after else None
+        return self._task_write(
+            self.tasks.block,
+            task_id,
+            waiting_on,
+            nudge,
+            assumption="a blocked task is off the agenda; Telegram nudges at "
+            "09:00 from nudge_after (default in 3 days) until it's unblocked",
+        )
+
+    def unblock_task(self, task_id: str, note: str = "") -> dict[str, Any]:
+        return self._task_write(
+            self.tasks.unblock,
+            task_id,
+            note or "",
+            assumption="an unblocked task is due today and listed first on the agenda",
+        )
+
     def link_note(self, task_id: str, note_id: str) -> dict[str, Any]:
         kind, _, rest = (note_id or "").partition(":")
         if kind != "entry" or not rest.isdigit():

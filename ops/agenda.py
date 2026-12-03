@@ -38,6 +38,7 @@ def _item(task: Task, day: date) -> dict:
         "source": task.source,
         "due": task.due,
         "late": bool(task.due and task.due < day.isoformat()),
+        "priority": task.priority,
     }
 
 
@@ -56,10 +57,11 @@ class Agenda:
     # --- reading ---
 
     def items_for(self, day: date) -> list[dict]:
-        """`day`'s agenda, oldest due date first."""
+        """`day`'s agenda: unblocked (priority) tasks first, then oldest due
+        date first."""
         tasks = sorted(
             (t for t in self._tasks() if on_agenda(t, day, self.today())),
-            key=lambda t: (t.due or "", t.entry_id),
+            key=lambda t: (not t.priority, t.due or "", t.entry_id),
         )
         return [_item(t, day) for t in tasks]
 

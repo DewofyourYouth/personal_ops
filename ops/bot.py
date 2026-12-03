@@ -16,6 +16,7 @@ import scheduling
 import voice
 from agenda import Agenda
 from agenda_handlers import AgendaHandlers
+from task_handlers import TaskHandlers
 from backlog import Backlog
 from baseline_tracker import Baseline
 from bot_constants import (
@@ -133,6 +134,7 @@ staleness_ = _StalenessChecker(
 
 # Feature handler instances, created in main() once app.bot exists.
 agenda_feature: "AgendaHandlers" = None  # type: ignore[assignment]
+task_feature: "TaskHandlers" = None  # type: ignore[assignment]
 router: "TextRouter" = None  # type: ignore[assignment]
 digest_feature: "DigestHandlers" = None  # type: ignore[assignment]
 reminders_feature: "ReminderHandlers" = None  # type: ignore[assignment]
@@ -343,6 +345,14 @@ async def due_tasks():
     if shabbat_.quiet_now():
         return
     await agenda_feature.deliver_due(ALLOWED_USER)
+
+
+async def nudge_blocked():
+    """Every morning at 09:00: blocked tasks whose nudge date has come, with
+    Unblock / ask-again buttons. Quiet on Shabbat; they go out next morning."""
+    if shabbat_.quiet_now():
+        return
+    await task_feature.nudge_blocked(ALLOWED_USER)
 
 
 async def review_batch():
@@ -1181,6 +1191,7 @@ async def _post_init(application):
         {
             "morning_plan": morning_plan,
             "due_tasks": due_tasks,
+            "nudge_blocked": nudge_blocked,
             "review_batch": review_batch,
             "remind_upcoming": remind_upcoming,
             "check_reminders": check_reminders,
@@ -1290,6 +1301,10 @@ def main():
         generation_enabled=config.agenda_generation_enabled,
     )
     agenda_feature.register(app)
+
+    global task_feature
+    task_feature = TaskHandlers(app.bot, logs, ALLOWED_USER)
+    task_feature.register(app)
 
     # Plugins (tracking-domain feature classes) self-register via the registry.
     global plugins

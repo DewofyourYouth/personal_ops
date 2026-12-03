@@ -537,6 +537,32 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
         return _call(writes.link_note, task_id, note_id)
 
     @server.tool(annotations=_WRITE)
+    def block_task(
+        task_id: str, waiting_on: str, nudge_after: str | None = None
+    ) -> dict[str, Any]:
+        """Mark an open task as waiting on someone or something ("waiting on
+        Everlaw's reply"). It leaves the agenda; Telegram nudges the user from
+        nudge_after on until it's unblocked. Blocking again updates both.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            waiting_on: who or what, in the user's words.
+            nudge_after: YYYY-MM-DD or "tomorrow"; default in 3 days.
+        """
+        return _call(writes.block_task, task_id, waiting_on, nudge_after=nudge_after)
+
+    @server.tool(annotations=_WRITE)
+    def unblock_task(task_id: str, note: str = "") -> dict[str, Any]:
+        """The thing a task waited on arrived: it goes back on today's agenda,
+        listed first.
+
+        Args:
+            task_id: "entry:N" of a blocked task (list_tasks shows `blocked`).
+            note: optional ("they replied with the quote").
+        """
+        return _call(writes.unblock_task, task_id, note=note)
+
+    @server.tool(annotations=_WRITE)
     def commit_plan(
         items: list[str],
         date: str = "today",

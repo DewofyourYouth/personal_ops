@@ -66,6 +66,15 @@ def start(
         id="due_tasks",
         replace_existing=True,
     )
+    # Blocked tasks past their nudge date (tasks plan, commit 3).
+    scheduler.add_job(
+        jobs["nudge_blocked"],
+        "cron",
+        hour=9,
+        minute=0,
+        id="nudge_blocked",
+        replace_existing=True,
+    )
     scheduler.add_job(
         jobs["remind_upcoming"],
         "interval",

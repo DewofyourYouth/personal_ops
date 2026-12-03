@@ -1778,7 +1778,8 @@ class TextRouter:
         push_m = re.match(r"^(?:push|defer)\s+(\d+)\s+(?:to|till|until)\s+(.+)$", lower)
         drop_m = re.match(r"^drop\s+(\d+)\b\s*(.*)$", lower)
         note_m = re.match(r"^note\s+(\d+)\s*[:\-–]?\s*(.*)$", lower)
-        m = defer_m or push_m or drop_m or note_m
+        wait_m = re.match(r"^(?:waiting|blocked)\s+(\d+)\s+on\s+(.+)$", lower)
+        m = defer_m or push_m or drop_m or note_m or wait_m
         if m is None:
             return False
         n = int(m.group(1))
@@ -1789,7 +1790,7 @@ class TextRouter:
         item = open_items[n - 1]
         # the user's own casing for reasons and notes
         rest = ""
-        if m is drop_m or m is note_m:
+        if m is drop_m or m is note_m or m is wait_m:
             orig = re.match(m.re.pattern, text.strip(), re.IGNORECASE)
             rest = (orig.group(2) if orig else m.group(2)).strip()
         try:
@@ -1818,6 +1819,13 @@ class TextRouter:
                     return True
                 self.tasks.drop(item["id"], rest, source="telegram")
                 await reply(f'🗑 "{item["text"]}" dropped: {rest}')
+            elif m is wait_m:
+                task = self.tasks.block(item["id"], rest, source="telegram")
+                await reply(
+                    f'⏳ "{item["text"]}" is waiting on {rest}. Off the agenda; '
+                    f"I'll ask on {date.fromisoformat(task.nudge_after):%a %-d %b}. "
+                    "/waiting lists it."
+                )
             else:
                 if not rest:
                     await reply(f"Send: note {n} <text>")
