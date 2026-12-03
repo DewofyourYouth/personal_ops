@@ -242,3 +242,45 @@ def test_unknown_source_format_is_rejected():
         )
     assert r.status_code == 422
     logs.write_metric.assert_not_called()
+
+
+def test_later_steps_run_same_day_is_not_a_duplicate(tmp_path):
+    """Regression (2026-12-03): the steps Shortcut posts a fixed end-of-day
+    `recorded_at`, so an evening run carries the same timestamp as the morning
+    one with a higher running total. Deduplicating on (ts, key, source) alone
+    dropped it and froze the day at 12,552 (actual 14,241). Same reading
+    resent is still a duplicate; a new value is stored and the max wins —
+    including after a JSONL replay into a fresh DB."""
+    logs = Logs(str(tmp_path))
+    client, _ = _client(logs=logs)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    at = "2026-12-03T23:59:00+02:00"
+
+    def post(value):
+        return client.post(
+            "/metrics",
+            json={
+                "key": "steps",
+                "value": value,
+                "recorded_at": at,
+                "source": "iphone",
+            },
+            headers=headers,
+        ).json()["duplicate"]
+
+    with client:
+        assert post(12552) is False
+        assert post(14241) is False
+        assert post(14241) is True
+
+    from datetime import date
+
+    day = date(2026, 12, 3)
+    rows = logs.db.metrics_max_per_day(day, day, "steps")
+    assert [r["value"] for r in rows] == [14241]
+
+    (tmp_path / "ops.db").unlink()
+    replayed = Logs(str(tmp_path))
+    replayed.sync_jsonl_to_db()
+    rows = replayed.db.query("SELECT value FROM metrics WHERE key = 'steps'")
+    assert len(rows) == 2

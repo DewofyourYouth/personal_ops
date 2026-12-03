@@ -125,9 +125,13 @@ samples double-counts (2026-12-02: 15,468 sent for an 11,471-step day). For each
 `{"key": "steps", "value": <sum>, "unit": "steps", "recorded_at": "<today>T23:59:00+02:00", "source": "iphone"}`
 (and again with `"source": "mi_fitness"`). Readings from different sources are stored side by
 side, and every reader takes the day's largest, so overlapping devices never add up. `source`
-is lowercase letters, digits and `_`. Using a fixed end-of-day `recorded_at` makes reruns the
-same day deduplicate (key + timestamp + source). If it runs more than once with different
-times, readers take the day's max anyway.
+is lowercase letters, digits and `_`. Using a fixed end-of-day `recorded_at` is fine: a rerun
+with the *same* total is a duplicate (key + timestamp + source + value), while a later run with
+a higher running total is stored, and readers take the day's max. Run the steps automation
+at least once late in the evening (e.g. 23:50) so the day's final total lands before midnight:
+a run after midnight counts toward the new day, and the previous day stays at whatever the
+last run saw (2026-12-03: an early run stored 12,552 of 14,241, and before this fix the
+evening rerun was also dropped as a duplicate).
 
 **Backfilling missed days** (e.g. steps since 2026-10-14): Apple Health still has them. Run a
 variant of the Shortcut that repeats over each missing date and sends that day's sum with that

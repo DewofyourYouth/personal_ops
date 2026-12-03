@@ -8,7 +8,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from db import EVENT_DEFAULTS, EVENT_TABLES, Database
+from db import EVENT_DEFAULTS, EVENT_TABLES, Database, metric_value_key
 from location import current_tz
 
 
@@ -344,7 +344,12 @@ class Logs:
                     continue
                 date_str = ts[:10]
                 if tag == "metric" and e.get("key"):
-                    k = (ts, e["key"], e.get("source", ""))
+                    k = (
+                        ts,
+                        e["key"],
+                        e.get("source", ""),
+                        metric_value_key(e.get("value", "")),
+                    )
                     if k in have_metrics:
                         continue
                     self.db.insert_metric(

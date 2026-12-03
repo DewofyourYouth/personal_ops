@@ -19,7 +19,6 @@ import sqlite3
 import threading
 from datetime import date
 
-
 _CREATE_ENTRIES = """
 CREATE TABLE IF NOT EXISTS entries (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -297,6 +296,15 @@ EVENT_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
 EVENT_DEFAULTS: dict[str, dict[str, str]] = {
     "task_event": {"op": "status", "fields": "{}"},
 }
+
+
+def metric_value_key(value) -> str:
+    """Normalize a metric value for duplicate checks: numbers compare as numbers
+    ("14241" == "14241.0" == 14241), anything else as its text."""
+    try:
+        return repr(float(value))
+    except (TypeError, ValueError):
+        return str(value)
 
 
 class Database:
@@ -681,13 +689,20 @@ class Database:
         )
         self._conn().commit()
 
-    def metric_exists(self, ts: str, key: str, source: str = "") -> bool:
-        """Whether this exact reading (time, key, device) was already ingested."""
+    def metric_exists(self, ts: str, key: str, value: float, source: str = "") -> bool:
+        """Whether this exact reading (time, key, device, value) was already ingested.
+
+        The value is part of the identity: the steps Shortcut sends a fixed
+        end-of-day timestamp, so a later run that day carries the same ts with
+        a higher running total. Treating that as a duplicate froze the day at
+        whatever the first run saw (2026-12-03: stored 12,552, actual 14,241).
+        """
         return (
             self._conn()
             .execute(
-                "SELECT 1 FROM metrics WHERE ts = ? AND key = ? AND source = ? LIMIT 1",
-                (ts, key, source),
+                "SELECT 1 FROM metrics WHERE ts = ? AND key = ? AND source = ? "
+                "AND CAST(value AS REAL) = ? LIMIT 1",
+                (ts, key, source, value),
             )
             .fetchone()
             is not None
@@ -746,11 +761,15 @@ class Database:
             .fetchall()
         )
 
-    def existing_metric_keys(self) -> set[tuple[str, str, str]]:
-        """Set of (ts, key, source) already in metrics — dedups JSONL recovery."""
+    def existing_metric_keys(self) -> set[tuple[str, str, str, str]]:
+        """Set of (ts, key, source, value) already in metrics — dedups JSONL recovery.
+
+        Values are normalized with `metric_value_key` so "14241" and "14241.0"
+        match. See `metric_exists` for why the value is part of the identity.
+        """
         return {
-            (r["ts"], r["key"], r["source"])
-            for r in self._conn().execute("SELECT ts, key, source FROM metrics")
+            (r["ts"], r["key"], r["source"], metric_value_key(r["value"]))
+            for r in self._conn().execute("SELECT ts, key, source, value FROM metrics")
         }
 
     def entry_by_uid(self, uid: str) -> sqlite3.Row | None:
