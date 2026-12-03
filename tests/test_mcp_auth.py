@@ -188,6 +188,18 @@ def test_health_is_public(env):
     assert client.get("/health").json() == {"status": "ok"}
 
 
+def test_icon_is_public_and_advertised(env):
+    client, _ = env
+    r = client.get("/icon.png")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/png"
+    assert r.content.startswith(b"\x89PNG")
+
+    _, tokens = _login(client)
+    info = _mcp(client, tokens["access_token"]).json()["result"]["serverInfo"]
+    assert info["icons"][0]["src"] == f"{PUBLIC}/icon.png"
+
+
 # --- registration policy ---
 
 
