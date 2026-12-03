@@ -474,6 +474,35 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
         return _call(writes.set_task_status, task_id, status, note=note)
 
     @server.tool(annotations=_WRITE)
+    def complete_task(
+        task_id: str,
+        outcome: str = "",
+        next_step: str = "",
+        next_due: str | None = None,
+    ) -> dict[str, Any]:
+        """Close the loop on a task: mark it done, record what came of it, and
+        turn the next step into a new task linked to it. Prefer this over
+        set_task_status(done) when the user says how it went or what's next.
+
+        Args:
+            task_id: "entry:N" from list_tasks.
+            outcome: what happened, in the user's words ("they sent the quote").
+            next_step: optional follow-up task text ("compare quotes Sunday").
+            next_due: optional "today", "tomorrow" or YYYY-MM-DD; otherwise a
+                day named in next_step is used, else it's undated.
+
+        Returns the done task (with next_task), the new task (with follows),
+        and an `assumptions` block.
+        """
+        return _call(
+            writes.complete_task,
+            task_id,
+            outcome=outcome,
+            next_step=next_step,
+            next_due=next_due,
+        )
+
+    @server.tool(annotations=_WRITE)
     def reschedule_task(task_id: str, due: str | None) -> dict[str, Any]:
         """Set or clear an open task's due date.
 

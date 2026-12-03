@@ -35,6 +35,7 @@ HELP_SECTIONS = {
 /queue — tasks due after today
 <code>schedule for Sunday: &lt;item&gt;</code> — add to a future day
 <code>done / missed &lt;N or name&gt;</code> — mark an item
+<code>done &lt;N&gt;: &lt;outcome&gt; → &lt;next step&gt;</code> — close the loop; the next step becomes a task
 <code>not today &lt;N&gt;</code> / <code>push &lt;N&gt; to sunday</code> — move it later (counted)
 <code>drop &lt;N&gt; &lt;reason&gt;</code> — decide not to do it
 <code>note &lt;N&gt; &lt;text&gt;</code> — 📝 add a note to it

@@ -713,3 +713,21 @@ MCP: `block_task(task_id, waiting_on, nudge_after=None)`,
 Data flow: block → task_event → fold sets `waiting_on` → `on_agenda` false,
 `nudges_due(today)` true from `nudge_after` → 09:00 job
 `TaskHandlers.nudge_blocked` → button → `TaskWriter.unblock` / `snooze_nudge`.
+
+## Tasks rebuild: close the loop (commit 4)
+
+Finishing a task can say what came of it and what's next.
+`TaskWriter.complete(task, outcome, next_step, next_due)`:
+1. with a next step, writes a new #task entry with `extra.follows =
+   "entry:N"` and a due date (`next_due`, else a day named in the text, else
+   none);
+2. appends one `status` event: done, the outcome as its `note`, and
+   `fields.next = "entry:M"`.
+
+The fold gives the done task `next_task` and the new one `follows`, so
+`list_tasks` shows the chain both ways and the weekly review can read
+outcomes. No new op: it's a status event with more in it.
+
+MCP: `complete_task(task_id, outcome="", next_step="", next_due=None)`.
+Telegram: `done N: <outcome> → <next step>` (also `->` or `next:`); plain
+`done N` and `done <name>` work as before.

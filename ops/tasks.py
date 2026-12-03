@@ -12,7 +12,10 @@ Ops (the `op` column; `fields` is JSON). Rows written before ops existed have
 op='status' and carry the status in the `status` column.
 
     status      the `status` column: open | done | missed | dropped | someday
-                (dropped needs a reason, kept in `note`)
+                (dropped needs a reason, kept in `note`). Closing the loop
+                (`TaskWriter.complete`): done, the outcome in `note`, and
+                fields {"next": "entry:M"} when a next-step task was created
+                (that task's entry has extra.follows = "entry:N")
     reschedule  {"due": "YYYY-MM-DD" | null}   set or clear the due date
     defer       {"due": "YYYY-MM-DD", "reason": str}   "not today": a later due
                 date that is also counted (Task.deferrals), so a task pushed
@@ -78,6 +81,8 @@ class Task:
     blocked_since: str | None = None
     nudge_after: str | None = None
     priority: bool = False  # unblocked: first on the agenda
+    follows: str | None = None  # the task this is the next step of
+    next_task: str | None = None  # the next step created when this closed
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -119,6 +124,10 @@ class Task:
             }
         if self.priority:
             out["priority"] = True
+        if self.follows:
+            out["follows"] = self.follows
+        if self.next_task:
+            out["next_task"] = self.next_task
         return out
 
     @property
@@ -136,13 +145,15 @@ def _json(value: str | None) -> dict[str, Any]:
 
 def new_task(entry: dict[str, Any]) -> Task:
     """A task as created: the entry's text, date and due date, nothing else."""
-    due = _json(entry.get("extra")).get("due")
+    extra = _json(entry.get("extra"))
+    due, follows = extra.get("due"), extra.get("follows")
     return Task(
         entry_id=entry["id"],
         text=entry["content"],
         created=entry["date"],
         source=entry.get("source") or "telegram",
         due=due if isinstance(due, str) else None,
+        follows=follows if isinstance(follows, str) else None,
     )
 
 
@@ -156,6 +167,7 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
             task.status_note = ev.get("note") or ""
             task.status_from = "event"
             task.status_date = (ev.get("ts") or "")[:10] or None
+            task.next_task = fields.get("next") or task.next_task
             if task.status != "open":
                 task.waiting_on = task.blocked_since = task.nudge_after = None
                 task.priority = False
@@ -369,6 +381,46 @@ class TaskWriter:
             return self.drop(task_id, note, source=source)
         task = self.get(task_id)
         return self._write(task, "status", source, status=status, note=note[:500])
+
+    def complete(
+        self,
+        task_id: str | int,
+        outcome: str = "",
+        next_step: str = "",
+        next_due: date | None = None,
+        *,
+        source: str,
+    ) -> tuple[Task, Task | None]:
+        """Close the loop: mark it done with what came of it, and turn the
+        next step (if any) into a new task linked both ways. The next step's
+        due date is `next_due`, else a date named in its text, else none.
+        Returns (the done task, the next task or None)."""
+        task = self.get(task_id)
+        if task.status == "done":
+            raise TaskError(f"{task.id} is already done.")
+        nxt = None
+        fields: dict[str, Any] = {}
+        next_step = (next_step or "").strip()
+        if next_step:
+            due = next_due or parse_due(next_step, self.today())[0]
+            extra: dict[str, Any] = {"follows": task.id}
+            if due:
+                extra["due"] = due.isoformat()
+            next_id = self.logs.write(
+                "task", next_step[:500], extra=extra, source=source
+            )
+            fields["next"] = f"entry:{next_id}"
+        done = self._write(
+            task,
+            "status",
+            source,
+            status="done",
+            note=(outcome or "").strip()[:500],
+            fields=fields,
+        )
+        if fields:
+            nxt = self.get(fields["next"])
+        return done, nxt
 
     def reschedule(self, task_id: str | int, due: date | None, *, source: str) -> Task:
         """Set the due date (None = undated). Not counted as a deferral."""
