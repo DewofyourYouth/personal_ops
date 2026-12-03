@@ -271,7 +271,7 @@ class ReclassifyHandlers:
         entry = self.logs.db.entry_by_id(entry_id)
         if entry is None:
             return ""
-        due = self.task_due.schedule(entry["content"])
+        due = self.task_due.schedule(entry_id, entry["content"])
         if due is None:
             return ""
         return f" — 📅 due {describe_due(due, date.today())}"

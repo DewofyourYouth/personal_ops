@@ -1,228 +1,163 @@
+"""The daily agenda as a view over tasks (tasks plan 1b/1c).
+
+There is no agenda file: adding to the agenda writes a #task with a due date,
+ticking it writes a task status event, and the same task is what list_tasks,
+the morning delivery and the review see.
+"""
+
+import json
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "ops"))
+import location
 from agenda import Agenda
+from logs import Logs
+from tasks import TaskStore
+
+TODAY = date.today()
 
 
 @pytest.fixture
-def agenda(tmp_path):
-    return Agenda(str(tmp_path))
+def logs(tmp_path) -> Logs:
+    location.init(str(tmp_path))
+    return Logs(str(tmp_path))
 
 
-def test_load_empty(agenda):
-    """A new agenda file loads with an empty items list."""
-    data = agenda.load()
-    assert data == {"items": []}
+@pytest.fixture
+def agenda(logs) -> Agenda:
+    return Agenda(logs)
 
 
-def test_accept_items(agenda):
-    """Accepting proposed agenda items stores open LLM-sourced tasks."""
-    items = agenda.accept_items(["Do laundry", "Review PRs"])
-    assert len(items) == 2
-    assert items[0]["text"] == "Do laundry"
-    assert items[0]["status"] == "open"
-    assert items[0]["source"] == "llm"
+def _tasks(logs):
+    return {t.title: t for t in TaskStore(logs.db).all()}
 
 
-def test_reconcile_rejects_already_committed_item(agenda):
-    """Reconciliation can remove a previously accepted item that is later rejected."""
-    # The screenshot bug: an item committed by an earlier "accept all" must be
-    # removable by unchecking it in a later proposal.
-    agenda.reconcile(["Apply to jobs", "Research lead", "Follow up headhunter"], [])
-    agenda.reconcile(["Apply to jobs", "Research lead"], ["Follow up headhunter"])
-    open_texts = [i["text"] for i in agenda.get_open()]
-    assert "Follow up headhunter" not in open_texts
-    assert open_texts == ["Apply to jobs", "Research lead"]
-
-
-def test_reconcile_no_minimum(agenda):
-    """Reconciliation accepts an empty set of approved items."""
-    agenda.reconcile(["A", "B"], [])
-    agenda.reconcile([], ["A", "B"])  # reject everything — a valid outcome
-    assert agenda.get_open() == []
-
-
-def test_reconcile_preserves_completed_history(agenda):
-    """Rejecting a completed item during reconciliation does not delete history."""
-    agenda.reconcile(["Walk"], [])
-    agenda.mark_status(agenda.get_open()[0]["id"], "done")
-    agenda.reconcile([], ["Walk"])  # rejecting a done item must not delete it
-    assert any(
-        i["text"] == "Walk" and i["status"] == "done" for i in agenda.get_status()
-    )
-
-
-def test_accept_items_persists(agenda):
-    """Accepted agenda items are written to persistent storage."""
-    agenda.accept_items(["Task A"])
-    data = agenda.load()
-    assert len(data["items"]) == 1
-    assert data["items"][0]["text"] == "Task A"
-
-
-def test_accept_items_appends(agenda):
-    """A second accept call appends items with incrementing ids."""
-    agenda.accept_items(["First"])
-    agenda.accept_items(["Second"])
-    data = agenda.load()
-    assert len(data["items"]) == 2
-    assert data["items"][1]["id"] == 1
-
-
-def test_mark_status_done(agenda):
-    """mark_status can change an agenda item to done."""
-    agenda.accept_items(["Do something"])
-    agenda.mark_status(0, "done")
-    data = agenda.load()
-    assert data["items"][0]["status"] == "done"
-
-
-def test_mark_status_missed(agenda):
-    """mark_status can change an agenda item to missed."""
-    agenda.accept_items(["Do something"])
-    agenda.mark_status(0, "missed")
-    assert agenda.load()["items"][0]["status"] == "missed"
-
-
-def test_get_open_filters(agenda):
-    """get_open returns only agenda items that are still open."""
-    agenda.accept_items(["Open task", "Closed task"])
-    agenda.mark_status(1, "done")
-    open_items = agenda.get_open()
-    assert len(open_items) == 1
-    assert open_items[0]["text"] == "Open task"
-
-
-def test_edit_item(agenda):
-    """edit_item replaces text and returns the previous value."""
-    agenda.accept_items(["Old text"])
-    old = agenda.edit_item(0, "New text")
-    assert agenda.load()["items"][0]["text"] == "New text"
-    assert old == "Old text"
-
-
-def test_edit_item_returns_none_for_missing_id(agenda):
-    """edit_item returns None when no item exists for the given id."""
-    agenda.accept_items(["Something"])
-    old = agenda.edit_item(99, "irrelevant")
-    assert old is None
-
-
-def test_accept_items_deduplicates(agenda):
-    """accept_items skips exact duplicates while preserving new tasks."""
-    agenda.accept_items(["Do laundry", "Job search"])
-    agenda.accept_items(["Job search", "Walk"])  # "Job search" already exists
-    items = agenda.load()["items"]
-    texts = [i["text"] for i in items]
-    assert texts.count("Job search") == 1
-    assert "Do laundry" in texts
-    assert "Walk" in texts
-
-
-def test_accept_items_dedup_case_insensitive(agenda):
-    """accept_items deduplicates task text case-insensitively."""
-    agenda.accept_items(["Anki review"])
-    agenda.accept_items(["anki review"])  # same, different case
-    assert len(agenda.load()["items"]) == 1
-
-
-def test_accept_custom_source(agenda):
-    """accept_items preserves a custom source label when one is supplied."""
-    items = agenda.accept_items(["Manual task"], source="manual")
-    assert items[0]["source"] == "manual"
-
-
-def test_edit_uses_position_not_id(agenda):
-    """Editing open items works with actual ids after earlier ids are completed."""
-    # First batch completes, leaving non-zero IDs for second batch
-    agenda.accept_items(["Old task A", "Old task B"])
-    agenda.mark_status(0, "done")
-    agenda.mark_status(1, "done")
-    agenda.accept_items(["New task 1", "New task 2"])  # IDs will be 2 and 3
-
-    open_items = agenda.get_open()
-    actual_id = open_items[0]["id"]
-    assert actual_id == 2  # not 0
-
-    agenda.edit_item(actual_id, "Edited new task 1")
-    assert agenda.get_open()[0]["text"] == "Edited new task 1"
-
-
-def test_get_status_returns_all_items(agenda):
-    """get_status returns all agenda items regardless of status."""
-    agenda.accept_items(["Task A", "Task B", "Task C"])
-    agenda.mark_status(0, "done")
-    agenda.mark_status(1, "missed")
-    all_items = agenda.get_status()
-    assert len(all_items) == 3
-    statuses = {i["text"]: i["status"] for i in all_items}
-    assert statuses["Task A"] == "done"
-    assert statuses["Task B"] == "missed"
-    assert statuses["Task C"] == "open"
-
-
-def test_get_status_empty(agenda):
-    """get_status returns an empty list when the agenda has no items."""
+def test_empty(agenda):
     assert agenda.get_status() == []
-
-
-def test_mark_status_uses_actual_id(agenda):
-    """mark_status targets actual item ids, not open-list positions."""
-    agenda.accept_items(["First"])
-    agenda.mark_status(0, "done")
-    agenda.accept_items(["Second"])  # ID is 1, not 0
-
-    open_items = agenda.get_open()
-    assert open_items[0]["id"] == 1
-    agenda.mark_status(open_items[0]["id"], "done")
     assert agenda.get_open() == []
 
 
-def test_existing_summary_empty(agenda):
-    """existing_summary is empty when there are no agenda items."""
+def test_accept_items_writes_tasks_due_today_and_no_file(agenda, logs):
+    items = agenda.accept_items(["Deep work", "Gym"], source="llm")
+    assert [i["text"] for i in items] == ["Deep work", "Gym"]
+    tasks = _tasks(logs)
+    assert {t.due for t in tasks.values()} == {TODAY.isoformat()}
+    assert {t.source for t in tasks.values()} == {"llm"}
+    assert [i["id"] for i in agenda.get_open()] == [t.entry_id for t in tasks.values()]
+    assert not list(Path(logs.log_dir).glob("*agenda*.json"))
+
+
+def test_adding_the_same_text_again_does_not_duplicate(agenda, logs):
+    agenda.accept_items(["Deep work"])
+    assert agenda.accept_items(["deep  WORK"]) == []
+    assert len(_tasks(logs)) == 1
+
+
+def test_adding_an_undated_task_moves_it_instead_of_copying(agenda, logs):
+    entry_id = logs.write("task", "call the plumber")
+    [item] = agenda.accept_items(["Call the plumber"])
+    assert item["id"] == entry_id
+    assert _tasks(logs)["call the plumber"].due == TODAY.isoformat()
+
+
+def test_a_task_due_today_is_not_pushed_later(agenda, logs):
+    agenda.accept_items(["pay rent"])
+    assert agenda.add(["pay rent"], TODAY + timedelta(days=3)) == []
+    assert _tasks(logs)["pay rent"].due == TODAY.isoformat()
+
+
+def test_mark_status_records_an_event(agenda, logs):
+    a, b = agenda.accept_items(["A", "B"])
+    assert agenda.mark_status(a["id"], "done")
+    assert agenda.mark_status(b["id"], "missed")
+    assert {i["text"]: i["status"] for i in agenda.get_status()} == {
+        "A": "done",
+        "B": "missed",
+    }
+    assert agenda.get_open() == []
+    assert len(logs.db.query("SELECT id FROM task_events")) == 2
+
+
+def test_mark_status_refuses_a_non_task(agenda, logs):
+    """A button from a pre-switch agenda message carries a small file id, not
+    a task's entry id; it must not write anything."""
+    note_id = logs.write("note", "just a note")
+    assert agenda.mark_status(note_id, "done") is False
+    assert agenda.mark_status(999, "done") is False
+    assert logs.db.query("SELECT id FROM task_events") == []
+
+
+def test_edit_item_is_a_correction_not_a_rewrite(agenda, logs):
+    [item] = agenda.accept_items(["Old text"])
+    assert agenda.edit_item(item["id"], "New text") == "Old text"
+    assert [i["text"] for i in agenda.get_open()] == ["New text"]
+    raw = logs.db.raw_entry_by_id(item["id"])
+    assert raw["content"] == "Old text"  # the entry row is untouched
+    assert agenda.edit_item(999, "x") is None
+
+
+def test_reconcile_rejection_never_silently_deletes(agenda, logs):
+    """Unchecking an item takes it off today's agenda. One the planner added
+    today is dropped (with a reason); the user's own task goes back to undated."""
+    agenda.accept_items(["planner idea"], source="llm")
+    logs.write("task", "user task", extra={"due": TODAY.isoformat()})
+    agenda.reconcile(accepted=["walk"], rejected=["planner idea", "user task"])
+    tasks = _tasks(logs)
+    assert (tasks["planner idea"].status, tasks["planner idea"].status_note) == (
+        "dropped",
+        "unchecked in today's plan",
+    )
+    assert (tasks["user task"].status, tasks["user task"].due) == ("open", None)
+    assert [i["text"] for i in agenda.get_open()] == ["walk"]
+
+
+def test_reconcile_keeps_completed_items(agenda):
+    [item] = agenda.accept_items(["Done task"])
+    agenda.mark_status(item["id"], "done")
+    agenda.reconcile(accepted=[], rejected=["Done task"])
+    assert [(i["text"], i["status"]) for i in agenda.get_status()] == [
+        ("Done task", "done")
+    ]
+
+
+def test_overdue_open_tasks_show_late_and_future_ones_wait(agenda):
+    agenda.add(["late one"], TODAY - timedelta(days=2))
+    agenda.add(["later"], TODAY + timedelta(days=1))
+    [item] = agenda.get_open()
+    assert (item["text"], item["late"]) == ("late one", True)
+    assert [i["text"] for i in agenda.upcoming()] == ["later"]
+
+
+def test_day_history_reads_old_files_and_tasks(agenda, logs):
+    yesterday = TODAY - timedelta(days=1)
+    (Path(logs.log_dir) / f"{yesterday}-agenda.json").write_text(
+        json.dumps({"items": [{"id": 0, "text": "old item", "status": "done"}]})
+    )
+    agenda.add(["task item", "old item"], yesterday)
+    texts = [i["text"] for i in agenda.day_history(yesterday)]
+    assert texts == ["old item", "task item"]
+
+
+def test_existing_summary(agenda):
     assert agenda.existing_summary() == ""
-
-
-def test_existing_summary_open_items(agenda):
-    """existing_summary lists currently open agenda items."""
-    agenda.accept_items(["Task A", "Task B"])
+    a, _ = agenda.accept_items(["Done task", "Open task"])
+    agenda.mark_status(a["id"], "done")
     summary = agenda.existing_summary()
-    assert "Still open" in summary
-    assert "Task A" in summary
-    assert "Task B" in summary
-
-
-def test_existing_summary_mixed_status(agenda):
-    """existing_summary separates open items from completed or missed history."""
-    agenda.accept_items(["Done task", "Open task"])
-    agenda.mark_status(0, "done")
-    summary = agenda.existing_summary()
-    assert "Already completed/missed" in summary
-    assert "Done task" in summary
-    assert "Still open" in summary
-    assert "Open task" in summary
-
-
-@pytest.mark.asyncio
-async def test_generate_calls_planner(agenda):
-    """Agenda.generate calls the planner with calendar events and no existing summary."""
-    mock_planner = AsyncMock()
-    mock_planner.propose.return_value = ["Item 1", "Item 2"]
-    result = await agenda.generate(mock_planner, calendar_events="10:00 standup")
-    mock_planner.propose.assert_called_once_with("10:00 standup", "")
-    assert result == ["Item 1", "Item 2"]
+    assert "Already completed/missed" in summary and "Done task" in summary
+    assert "Still open" in summary and "Open task" in summary
 
 
 @pytest.mark.asyncio
 async def test_generate_passes_existing_summary(agenda):
-    """Agenda.generate passes existing agenda context to the planner."""
     agenda.accept_items(["Existing open task"])
-    mock_planner = AsyncMock()
-    mock_planner.propose.return_value = []
-    await agenda.generate(mock_planner)
-    _, summary_arg = mock_planner.propose.call_args[0]
-    assert "Existing open task" in summary_arg
+    planner = AsyncMock()
+    planner.propose.return_value = ["Item 1"]
+    assert await agenda.generate(planner, calendar_events="10:00 standup") == ["Item 1"]
+    calendar, summary = planner.propose.call_args[0]
+    assert calendar == "10:00 standup"
+    assert "Existing open task" in summary

@@ -16,7 +16,6 @@ import scheduling
 import voice
 from agenda import Agenda
 from agenda_handlers import AgendaHandlers
-from agenda_queue import AgendaQueue
 from backlog import Backlog
 from baseline_tracker import Baseline
 from bot_constants import (
@@ -103,8 +102,7 @@ import location
 
 location.init(LOG_DIR)
 logs = Logs(LOG_DIR)
-agenda_ = Agenda(LOG_DIR)
-queue_ = AgendaQueue(LOG_DIR)
+agenda_ = Agenda(logs)
 backlog_ = Backlog(LOG_DIR)
 reminders = Reminders()
 hypotheses_ = Hypotheses(logs.db)
@@ -295,7 +293,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Couldn't parse that day. Try: Sunday, Monday, tomorrow…"
             )
             return
-        queue_.add(item_text, target)
+        agenda_.add([item_text], target, source="backlog")
         backlog_.remove(item_id)
         await update.message.reply_text(
             f"📅 Queued for {target.strftime('%A %b %d')}: {html.escape(item_text)}",
@@ -927,11 +925,11 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ALLOWED_USER:
         return
     assert update.message is not None
-    pending = queue_.pending()
+    pending = agenda_.upcoming()
     if not pending:
-        await update.message.reply_text("No items queued.")
+        await update.message.reply_text("No tasks due after today.")
         return
-    lines = ["📅 <b>Queued agenda items:</b>\n"]
+    lines = ["📅 <b>Tasks due after today:</b>\n"]
     for item in pending:
         lines.append(f"• {item['date']} — {html.escape(item['text'])}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -1041,7 +1039,7 @@ async def handle_backlog_callback(update: Update, context: ContextTypes.DEFAULT_
             target = _parse_queue_date(day_str) if item else None
             if not item or not target:
                 return
-            queue_.add(item["text"], target)
+            agenda_.add([item["text"]], target, source="backlog")
             backlog_.remove(backlog_id)
             await render_remaining(
                 f"📅 Queued for {target.strftime('%A %b %d')}: {html.escape(item['text'])}"
@@ -1285,7 +1283,6 @@ def main():
     agenda_feature = AgendaHandlers(
         app.bot,
         agenda_,
-        queue_,
         gcal_,
         planner_,
         logs,
@@ -1301,7 +1298,6 @@ def main():
         context=context_,
         planner=planner_,
         gcal=gcal_,
-        queue=queue_,
         agenda=agenda_,
         backlog=backlog_,
         baseline=baseline_,

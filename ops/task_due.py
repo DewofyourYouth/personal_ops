@@ -1,23 +1,12 @@
-"""Due dates for #task entries — deterministic, no LLM.
+"""Due-date phrases in task text — deterministic, no LLM.
 
-A task like "tomorrow bring the cups" used to be logged as a bare label: the
-"tomorrow" was never read, so nothing surfaced it on the day. Here the date phrase
-is parsed with plain rules and the task is scheduled through the existing agenda
-plumbing:
-
-- due today  → straight onto today's agenda
-- due later  → the AgendaQueue for that date; the morning `deliver_due` job
-  (AgendaHandlers) moves it onto that day's agenda and says so
-
-The entry itself is never rewritten; the due date rides along in the entry's
-`extra` and the agenda item gets the text with the date phrase removed.
+"tomorrow bring the cups" → (tomorrow's date, "bring the cups"). The due date
+is stored on the task (entry extra.due, or a reschedule event; see tasks.py)
+and the agenda shows the text with the phrase removed.
 """
 
 import re
 from datetime import date, timedelta
-
-from agenda import Agenda
-from agenda_queue import AgendaQueue
 
 _WEEKDAYS = {
     "monday": 0,
@@ -113,27 +102,3 @@ def describe_due(due: date, today: date) -> str:
     if due == today + timedelta(days=1):
         return "tomorrow"
     return due.strftime("%a %-d %b")
-
-
-class TaskDue:
-    """Schedules a #task by its due-date phrase. Idempotent: scheduling the same
-    task twice (logged, then confirmed in the picker) lands it once."""
-
-    def __init__(self, agenda: Agenda, queue: AgendaQueue) -> None:
-        self.agenda = agenda
-        self.queue = queue
-
-    def schedule(self, content: str, today: date | None = None) -> date | None:
-        """Parse `content`; put it on today's agenda or queue it for its day.
-        Returns the due date, or None when the text names no date."""
-        today = today or date.today()
-        due, item = parse_due(content, today)
-        if due is None:
-            return None
-        if due == today:
-            new_items = self.agenda.accept_items([item], source="task")
-            if new_items:
-                self.agenda.write_to_markdown(new_items)
-        else:
-            self.queue.add(item, due)
-        return due

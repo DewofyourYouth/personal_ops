@@ -98,7 +98,6 @@ def feature(enabled=False):
     return AgendaHandlers(
         bot=AsyncMock(),
         agenda=MagicMock(),
-        queue=MagicMock(),
         gcal=MagicMock(),
         planner=MagicMock(),
         logs=MagicMock(),
@@ -108,10 +107,10 @@ def feature(enabled=False):
 
 
 @pytest.mark.asyncio
-async def test_disabled_proposal_is_silent_and_does_not_consume_queue_or_call_services():
+async def test_disabled_proposal_is_silent_and_does_not_call_services():
     h = feature()
     await h.send_proposal(1)
-    for service in (h.bot, h.agenda, h.queue, h.gcal, h.planner, h.logs):
+    for service in (h.bot, h.agenda, h.gcal, h.planner, h.logs):
         assert service.mock_calls == []
 
 

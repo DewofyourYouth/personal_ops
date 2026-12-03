@@ -1,9 +1,9 @@
 import json
 import re
 from datetime import date, datetime, timedelta
-from pathlib import Path
 
 import anthropic
+from agenda import Agenda
 from baseline_tracker import Baseline
 from context import Context
 from insights import KINDS as INSIGHT_KINDS
@@ -2164,12 +2164,8 @@ class Planner:
         counts: dict = defaultdict(lambda: {"done": 0, "missed": 0, "total": 0})
         for i in range(1, days + 1):
             d = date.today() - timedelta(days=i)
-            path = Path(self.logs.log_dir) / f"{d}-agenda.json"
-            if not path.exists():
-                continue
             try:
-                data = json.loads(path.read_text())
-                for item in data.get("items", []):
+                for item in Agenda(self.logs).day_history(d):
                     key = item["text"].lower()[:60]
                     counts[key]["total"] += 1
                     if item["status"] in ("done", "missed"):

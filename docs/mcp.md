@@ -613,3 +613,48 @@ those rows in order to get the task's current state:
   from an agenda tick.
 - New status `dropped` (dropped on purpose, unlike `missed`); writers come in
   the defer/drop commit.
+
+## Tasks rebuild: the agenda is a view over tasks (1b/1c)
+
+Nothing writes `YYYY-MM-DD-agenda.json` or `agenda-queue.json` any more.
+
+```
+"#task call Rav Sudri tomorrow"     → #task entry, extra.due = tomorrow
+"for Sunday's agenda: X, Y"         → #task X, #task Y, due Sunday (or moves an
+"add: X" / commit_plan / add_task      open task with the same title there)
+picker/review confirms a #task      → reschedule event with the parsed due date
+✅/❌ on the agenda, done N, MCP    → status event on the task
+"edit N new text"                   → entry correction (the row is untouched)
+```
+
+`ops/agenda.py` keeps the interface the Telegram code used (`get_open`,
+`get_status`, `mark_status`, `accept_items`, …), but reads and writes tasks.
+`tasks.on_agenda(task, day)` decides what's on a day:
+- due that day;
+- overdue and still open (shown "was due …" every morning until resolved:
+  nothing silently drops off);
+- overdue and resolved that day.
+
+Undated and `someday` tasks never are. Agenda item ids are entry ids, so a
+Telegram tick, `list_tasks` and MCP `set_task_status("entry:N")` all change
+the same task. `/queue` lists open tasks due after today.
+
+Rejecting a proposed item (agenda generation, off by default) takes it off
+today without deleting it: an item the planner added today becomes `dropped`,
+and the user's own task goes back to undated.
+
+History: old agenda files are read only, through `Agenda.day_history`, which
+the daily summary, stats and planner history use. `agenda:YYYY-MM-DD:N` ids
+from `list_tasks` are read-only history.
+
+## Tasks rebuild: migration (1d)
+
+`python ops/migrate_tasks.py` prints a dry run; `--apply` appends events. It
+only appends and is safe to re-run:
+- queued items and today's/future open agenda items become their task's due
+  date;
+- agenda ticks on a task that has no status of its own become status events.
+
+Past open agenda items that match no task, and the backlog, are reported but
+not touched. On production (2026-12-03) the only events are 3 statuses taken
+from ticks, plus a report of 152 stale planner items and 1 backlog item.

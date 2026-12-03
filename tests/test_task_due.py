@@ -1,11 +1,9 @@
 """Due dates on #task entries.
 
 Regression: "tomorrow bring the cups" was logged as a #task and never surfaced
-again. The date phrase was never read, and the only thing that drained the
-AgendaQueue was the morning agenda proposal, which is switched off. These tests
-pin the deterministic parser, the scheduling (today → agenda, later → queue), the
-morning delivery that runs without agenda generation, and the confirm path
-through the low-confidence picker.
+again. These tests pin the deterministic parser, the due date stored on the
+task (no agenda/queue files), the morning delivery that runs without agenda
+generation, and the confirm path through the low-confidence picker.
 """
 
 import sys
@@ -17,11 +15,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "ops"))
+import location
 from agenda import Agenda
 from agenda_handlers import AgendaHandlers
-from agenda_queue import AgendaQueue
+from logs import Logs
 from reclassify_handlers import ReclassifyHandlers
-from task_due import TaskDue, describe_due, parse_due
+from task_due import describe_due, parse_due
+from tasks import TaskDue, TaskStore
 from text_router import TextRouter
 
 WED = date(2026, 12, 2)  # a Wednesday
@@ -70,55 +70,42 @@ def test_describe_due():
 # --- scheduling ---
 
 
-def test_schedule_today_goes_on_agenda_later_goes_to_queue(tmp_path):
-    agenda, queue = Agenda(str(tmp_path)), AgendaQueue(str(tmp_path))
-    task_due = TaskDue(agenda, queue)
+@pytest.fixture
+def logs(tmp_path) -> Logs:
+    location.init(str(tmp_path))
+    return Logs(str(tmp_path))
+
+
+def test_due_for_parses_without_side_effects(logs):
     today = date.today()
-
-    assert task_due.schedule("call mom today", today) == today
-    assert [i["text"] for i in agenda.get_open()] == ["call mom"]
-
-    tomorrow = today + timedelta(days=1)
-    assert task_due.schedule("tomorrow bring the cups", today) == tomorrow
-    assert queue.load()[0]["text"] == "bring the cups"
-    assert queue.load()[0]["date"] == tomorrow.isoformat()
-
-    assert task_due.schedule("fix the bike", today) is None
+    assert TaskDue.due_for("call mom today", today) == today
+    assert TaskDue.due_for("tomorrow bring the cups", today) == today + timedelta(1)
+    assert TaskDue.due_for("fix the bike", today) is None
+    assert not list(Path(logs.log_dir).glob("*agenda*.json"))
 
 
-def test_schedule_is_idempotent(tmp_path):
-    """Logged, then confirmed in the picker: one queued item, not two."""
-    queue = AgendaQueue(str(tmp_path))
-    task_due = TaskDue(Agenda(str(tmp_path)), queue)
-    task_due.schedule("tomorrow bring the cups")
-    task_due.schedule("tomorrow bring the cups")
-    assert len(queue.load()) == 1
-
-
-def test_pop_due_includes_overdue_and_keeps_future(tmp_path):
-    queue = AgendaQueue(str(tmp_path))
-    today = date.today()
-    queue.add("missed while bot was down", today - timedelta(days=2))
-    queue.add("due today", today)
-    queue.add("later", today + timedelta(days=1))
-
-    popped = queue.pop_due()
-    assert [i["text"] for i in popped] == ["missed while bot was down", "due today"]
-    assert [i["text"] for i in queue.load()] == ["later"]
+def test_schedule_records_the_due_date_once(logs):
+    """Logged, then confirmed in the picker: one reschedule event, not two."""
+    entry_id = logs.write("task", "tomorrow bring the cups")
+    task_due = TaskDue(logs)
+    task_due.schedule(entry_id, "tomorrow bring the cups")
+    task_due.schedule(entry_id, "tomorrow bring the cups")
+    [task] = TaskStore(logs.db).all()
+    assert task.due == (date.today() + timedelta(days=1)).isoformat()
+    assert len(logs.db.query("SELECT id FROM task_events")) == 1
 
 
 # --- morning delivery ---
 
 
-def _agenda_feature(tmp_path, generation_enabled=False):
+def _agenda_feature(logs, generation_enabled=False):
     bot = AsyncMock()
     feature = AgendaHandlers(
         bot,
-        Agenda(str(tmp_path)),
-        AgendaQueue(str(tmp_path)),
+        Agenda(logs),
         gcal=MagicMock(),
         planner=MagicMock(),
-        logs=MagicMock(),
+        logs=logs,
         allowed_user=1,
         generation_enabled=generation_enabled,
     )
@@ -126,32 +113,43 @@ def _agenda_feature(tmp_path, generation_enabled=False):
 
 
 @pytest.mark.asyncio
-async def test_deliver_due_works_with_generation_disabled(tmp_path):
-    feature, bot = _agenda_feature(tmp_path, generation_enabled=False)
+async def test_deliver_due_works_with_generation_disabled(logs):
+    feature, bot = _agenda_feature(logs, generation_enabled=False)
     today = date.today()
-    feature.agenda.accept_items(["already on the agenda"], source="user")
-    feature.queue.add("bring the cups", today)
-    feature.queue.add("pay rent", today - timedelta(days=1))
-    feature.queue.add("later thing", today + timedelta(days=3))
+    feature.agenda.add(["bring the cups"], today)
+    feature.agenda.add(["pay rent"], today - timedelta(days=1))
+    feature.agenda.add(["later thing"], today + timedelta(days=3))
 
     await feature.deliver_due(1)
 
-    open_texts = [i["text"] for i in feature.agenda.get_open()]
-    assert "bring the cups" in open_texts and "pay rent" in open_texts
-    assert [i["text"] for i in feature.queue.load()] == ["later thing"]
-
     kwargs = bot.send_message.await_args.kwargs
     assert "Due today" in kwargs["text"]
+    assert "pay rent" in kwargs["text"] and "bring the cups" in kwargs["text"]
     assert "was due" in kwargs["text"]  # the overdue one is flagged
-    assert "already on the agenda" not in kwargs["text"]
-    # Buttons only for the two delivered items, numbered like the message.
+    assert "later thing" not in kwargs["text"]
     buttons = [b.text for row in kwargs["reply_markup"].inline_keyboard for b in row]
     assert buttons == ["✅ 1 Done", "❌ 1 Missed", "✅ 2 Done", "❌ 2 Missed"]
 
 
 @pytest.mark.asyncio
-async def test_deliver_due_is_silent_when_nothing_due(tmp_path):
-    feature, bot = _agenda_feature(tmp_path)
+async def test_overdue_task_stays_until_resolved(logs):
+    """Nothing silently drops off: an overdue open task is delivered again the
+    next morning, and stops once it's ticked."""
+    feature, bot = _agenda_feature(logs)
+    [item] = feature.agenda.add(["pay rent"], date.today() - timedelta(days=3))
+    await feature.deliver_due(1)
+    assert "pay rent" in bot.send_message.await_args.kwargs["text"]
+    assert feature.agenda.mark_status(item["id"], "done")
+    bot.send_message.reset_mock()
+    await feature.deliver_due(1)
+    bot.send_message.assert_not_awaited()
+    # ...but it still shows on today's status as done today.
+    assert [i["status"] for i in feature.agenda.get_status()] == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_deliver_due_is_silent_when_nothing_due(logs):
+    feature, bot = _agenda_feature(logs)
     await feature.deliver_due(1)
     bot.send_message.assert_not_awaited()
 
@@ -159,11 +157,10 @@ async def test_deliver_due_is_silent_when_nothing_due(tmp_path):
 # --- the two ways a task gets its due date ---
 
 
-def _router(tmp_path):
+def _router(logs):
     services = types.SimpleNamespace(
-        logs=MagicMock(),
-        agenda=Agenda(str(tmp_path)),
-        queue=AgendaQueue(str(tmp_path)),
+        logs=logs,
+        agenda=Agenda(logs),
         backlog=MagicMock(),
         reminders=MagicMock(),
         gcal=MagicMock(),
@@ -172,51 +169,46 @@ def _router(tmp_path):
         hypotheses=MagicMock(),
         food_registry=MagicMock(),
     )
-    router = TextRouter(
+    return TextRouter(
         bot=AsyncMock(), services=services, shabbat=MagicMock(), allowed_user=1
     )
-    router.logs.write.return_value = 7
-    return router
 
 
 @pytest.mark.asyncio
-async def test_confident_task_is_queued_and_reply_shows_due(tmp_path):
-    router = _router(tmp_path)
+async def test_confident_task_gets_its_due_date_and_reply_shows_it(logs):
+    router = _router(logs)
     reply = AsyncMock()
 
     await router.process_text("task: tomorrow bring the cups", reply)
 
     tomorrow = date.today() + timedelta(days=1)
-    assert router.queue.load()[0]["text"] == "bring the cups"
-    tag, content = router.logs.write.call_args.args
-    assert (tag, content) == ("task", "tomorrow bring the cups")  # entry unchanged
-    assert router.logs.write.call_args.kwargs["extra"]["due"] == tomorrow.isoformat()
+    [task] = TaskStore(logs.db).all()
+    assert task.text == "tomorrow bring the cups"  # entry unchanged
+    assert (task.title, task.due) == ("bring the cups", tomorrow.isoformat())
     assert "due tomorrow" in reply.await_args.args[0]
+    # One identity: tomorrow's agenda shows the task itself, by its entry id.
+    [item] = Agenda(logs).items_for(tomorrow)
+    assert item["id"] == task.entry_id
 
 
 @pytest.mark.asyncio
-async def test_picker_confirming_task_schedules_it(tmp_path):
+async def test_picker_confirming_task_schedules_it(logs):
     """The reported case: the classifier was unsure, the picker confirmed
     #task — the due date must still be picked up."""
-    logs = MagicMock()
-    logs.db.entry_by_id.return_value = {
-        "id": 5,
-        "tag": "task",
-        "content": "tomorrow bring the cups",
-    }
+    entry_id = logs.write("task", "tomorrow bring the cups")
     rc = ReclassifyHandlers(AsyncMock(), logs, allowed_user=1)
-    queue = AgendaQueue(str(tmp_path))
-    rc.task_due = TaskDue(Agenda(str(tmp_path)), queue)
+    rc.task_due = TaskDue(logs)
 
     query = MagicMock()
-    query.data = "rc:keep:5:task"
+    query.data = f"rc:keep:{entry_id}:task"
     query.from_user.id = 1
     query.answer = AsyncMock()
     query.edit_message_text = AsyncMock()
     await rc.handle_callback(types.SimpleNamespace(callback_query=query), None)
 
-    assert queue.load()[0]["text"] == "bring the cups"
+    [task] = TaskStore(logs.db).all()
+    assert task.due == (date.today() + timedelta(days=1)).isoformat()
     assert "due tomorrow" in query.edit_message_text.await_args.args[0]
 
     # Confirming a non-task label schedules nothing.
-    assert rc._schedule_if_task(5, "note") == ""
+    assert rc._schedule_if_task(entry_id, "note") == ""

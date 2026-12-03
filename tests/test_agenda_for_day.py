@@ -80,7 +80,6 @@ def _make_router(planner=None):
     services = types.SimpleNamespace(
         logs=MagicMock(),
         agenda=MagicMock(),
-        queue=MagicMock(),
         backlog=MagicMock(),
         reminders=MagicMock(),
         gcal=MagicMock(),
@@ -121,11 +120,17 @@ async def test_for_tomorrows_agenda_queues_each_split_item():
         reply,
     )
 
-    assert router.queue.add.call_args_list == [
-        call("prepare for the interview", _TOMORROW),
-        call("do some of the Coursera work", _TOMORROW),
-        call("get Alulov and Etrog", _TOMORROW),
-        call("start with Asuka", _TOMORROW),
+    assert router.agenda.add.call_args_list == [
+        call(
+            [
+                "prepare for the interview",
+                "do some of the Coursera work",
+                "get Alulov and Etrog",
+                "start with Asuka",
+            ],
+            _TOMORROW,
+            source="user",
+        )
     ]
     router.agenda_feature.commit_agenda.assert_not_called()
     reply.assert_called_once()
@@ -146,7 +151,7 @@ async def test_for_todays_agenda_commits_directly_not_queued():
 
     await router.process_text("For today's agenda, call the dentist", reply)
 
-    router.queue.add.assert_not_called()
+    router.agenda.add.assert_not_called()
     router.agenda_feature.commit_agenda.assert_called_once_with(
         ["call the dentist"], source="user"
     )
@@ -167,4 +172,6 @@ async def test_for_day_agenda_single_item_skips_split_call():
 
     await router.process_text("For tomorrow's agenda, renew my passport", reply)
 
-    router.queue.add.assert_called_once_with("renew my passport", _TOMORROW)
+    router.agenda.add.assert_called_once_with(
+        ["renew my passport"], _TOMORROW, source="user"
+    )

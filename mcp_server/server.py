@@ -633,12 +633,10 @@ def main() -> None:
     writes = None
     if os.getenv("MCP_READ_ONLY", "").strip() != "1":
         from agenda import Agenda
-        from agenda_queue import AgendaQueue
         from logs import Logs
 
-        writes = OpsWrites(
-            Logs(str(data_dir)), Agenda(str(data_dir)), AgendaQueue(str(data_dir))
-        )
+        write_logs = Logs(str(data_dir))
+        writes = OpsWrites(write_logs, Agenda(write_logs))
     if "--http" not in sys.argv[1:]:
         build_server(queries, writes=writes).run("stdio")
         return
