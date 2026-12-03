@@ -44,6 +44,7 @@ from location import current_tz
 from media import send_sticker
 from tags import PREFIXES
 from task_due import describe_due, parse_due
+from projects import ProjectWriter
 from tasks import TaskDue, TaskError, TaskWriter
 from threads import ThreadStore
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
@@ -778,6 +779,7 @@ class TextRouter:
         # "#task … tomorrow" → the task's due date (see tasks.TaskDue).
         self.task_due = TaskDue(self.logs)
         self.tasks = TaskWriter(self.logs)
+        self.projects = ProjectWriter(self.logs)
         # Phase 5c thread state (set by bot.py). None = no corrections-by-number
         # and no multi-item split, e.g. in tests that don't need them.
         self.threads: ThreadStore | None = None
@@ -1781,6 +1783,36 @@ class TextRouter:
         await reply("\n".join(lines))
         return True
 
+    async def _try_project_command(self, text: str, reply) -> bool:
+        new_m = re.match(
+            r"^new\s+project[:\s]+(.+?)\s*(?:→|->|:)\s*(.+)$", text.strip(), re.I
+        )
+        next_m = re.match(r"^next\s+(?:for\s+)?(.+?)\s*:\s*(.+)$", text.strip(), re.I)
+        try:
+            if new_m:
+                p = self.projects.create(
+                    new_m.group(1), "", new_m.group(2), source="telegram"
+                )
+                await reply(
+                    f'📂 Project "{p.name}" started. Next action: '
+                    f'"{p.next_action.title if p.next_action else "?"}". /projects'
+                )
+                return True
+            if next_m:
+                p = self.projects.set_next_action(
+                    next_m.group(1), next_m.group(2), source="telegram"
+                )
+                await reply(
+                    f'▶️ {p.name} → "{p.next_action.title if p.next_action else "?"}"'
+                )
+                return True
+        except TaskError as e:
+            if next_m and str(e).startswith("No project matches"):
+                return False  # just a message starting with "next …:"
+            await reply(str(e))
+            return True
+        return False
+
     async def _try_task_command(self, text: str, lower: str, reply) -> bool:
         """Task changes on today's open agenda items, by their number in
         /agenda. Returns True if the message was one of these commands."""
@@ -1896,6 +1928,9 @@ class TextRouter:
 
         # not today N / push N to <day> / drop N <reason> / note N <text>
         if await self._try_task_command(text, lower, reply):
+            return
+        # new project <name> → <action> / next <project>: <action>
+        if await self._try_project_command(text, reply):
             return
 
         # done N / missed N — mark by number

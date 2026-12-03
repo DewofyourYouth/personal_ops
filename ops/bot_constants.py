@@ -41,6 +41,9 @@ HELP_SECTIONS = {
 <code>note &lt;N&gt; &lt;text&gt;</code> — 📝 add a note to it
 <code>waiting &lt;N&gt; on &lt;who/what&gt;</code> — blocked: off the agenda, nudged in 3 days
 /waiting — blocked tasks, with 🔓 Unblock (top of today) / ⏰ ask again later
+/projects — projects, each with one next action (⚠️ = needs one)
+<code>new project &lt;name&gt; → &lt;first action&gt;</code> — start a project
+<code>next &lt;project&gt;: &lt;action&gt;</code> — set its next action
 <code>add: &lt;text&gt;</code> — add your own item
 <code>edit &lt;N&gt; &lt;new text&gt;</code> — edit an item""",
     ),
@@ -152,6 +155,7 @@ BOT_COMMANDS = [
     ("events", "Today's calendar events"),
     ("queue", "Tasks due after today"),
     ("waiting", "Tasks waiting on someone or something"),
+    ("projects", "Projects and their one next action"),
     # Habits & routines
     ("habits", "Daily habits checklist"),
     ("habitcheck", "On-demand end-of-day habit check"),

@@ -196,6 +196,20 @@ def build_server(
         return _call(queries.list_tasks, status=status, scope=scope, days=days)
 
     @server.tool(annotations=_READ_ONLY)
+    def list_projects(include_closed: bool = False) -> dict[str, Any]:
+        """The user's projects, each with exactly one next action.
+
+        A project is an outcome bigger than one task. Its next action is the
+        one task to do next; `stalled: true` means it has none that's open
+        and needs one (ask the user what the very next step is, then call
+        set_next_action). Stalled projects come first.
+
+        Args:
+            include_closed: also list done and dropped projects.
+        """
+        return _call(queries.list_projects, include_closed=include_closed)
+
+    @server.tool(annotations=_READ_ONLY)
     def get_directives() -> dict[str, Any]:
         """Every standing directive or policy the user has declared, oldest first.
 
@@ -590,6 +604,43 @@ def _register_write_tools(server: MCPServer, writes: OpsWrites) -> None:
             note: optional ("they replied with the quote").
         """
         return _call(writes.unblock_task, task_id, note=note)
+
+    @server.tool(annotations=_WRITE)
+    def create_project(name: str, outcome: str, next_action: str) -> dict[str, Any]:
+        """Start a project: an outcome that takes more than one task.
+
+        Args:
+            name: short name ("Levantine OPI").
+            outcome: what done looks like ("OPI booked and taken, 2+ rating").
+            next_action: required. The very next physical step, as text (a new
+                task is created) or an open task id "entry:N".
+        """
+        return _call(writes.create_project, name, outcome, next_action)
+
+    @server.tool(annotations=_WRITE)
+    def set_next_action(project: str, next_action: str) -> dict[str, Any]:
+        """Replace a project's next action (there is only ever one).
+
+        Args:
+            project: "project:<slug>" from list_projects, or its name.
+            next_action: text (a new task) or an open task id "entry:N".
+        """
+        return _call(writes.set_next_action, project, next_action)
+
+    @server.tool(annotations=_WRITE)
+    def set_project_status(
+        project: str,
+        status: Literal["active", "someday", "done", "dropped"],
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Change a project's status. Nothing is deleted.
+
+        Args:
+            project: "project:<slug>" or its name.
+            status: active, someday, done or dropped (dropped needs a reason).
+            reason: why, in the user's words.
+        """
+        return _call(writes.set_project_status, project, status, reason=reason)
 
     @server.tool(annotations=_WRITE)
     def commit_plan(

@@ -218,6 +218,21 @@ CREATE TABLE IF NOT EXISTS guardrail_events (
 CREATE INDEX IF NOT EXISTS idx_guardrail_events_gid ON guardrail_events(guardrail_id);
 """
 
+# Projects (tasks plan, commit 5): create / next_action / status events,
+# never edited. `fields` is JSON; see ops/projects.py for the fold.
+_CREATE_PROJECT_EVENTS = """
+CREATE TABLE IF NOT EXISTS project_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid        TEXT NOT NULL UNIQUE,
+    ts         TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    op         TEXT NOT NULL,
+    fields     TEXT NOT NULL DEFAULT '{}',
+    source     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_events_pid ON project_events(project_id);
+"""
+
 # What every reader sees: entries with their entry_events applied. A retracted
 # entry is gone (unless a later correction restored it); a corrected one carries
 # the latest corrected tag and content, each field taken from the newest event
@@ -270,6 +285,10 @@ EVENT_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "guardrail_event": (
         "guardrail_events",
         ("uid", "ts", "guardrail_id", "op", "rule", "statement", "reason", "source"),
+    ),
+    "project_event": (
+        "project_events",
+        ("uid", "ts", "project_id", "op", "fields", "source"),
     ),
 }
 
@@ -334,6 +353,7 @@ class Database:
         conn.executescript(_CREATE_PLAN_OVERRIDES)
         conn.executescript(_CREATE_TASK_EVENTS)
         conn.executescript(_CREATE_GUARDRAIL_EVENTS)
+        conn.executescript(_CREATE_PROJECT_EVENTS)
         # Migration: entries.extra — optional JSON riding on the same row as the
         # entry it describes (e.g. a voice note's affect_features). ALTER has no
         # IF NOT EXISTS, so guard with the live column list.
