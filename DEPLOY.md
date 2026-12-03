@@ -117,11 +117,17 @@ Use Shortcut variables for `value` and `recorded_at`. Set the automation to **Ru
 Immediately**. Re-sending the latest sample is harmless because key + sample timestamp are
 deduplicated.
 
-**Steps** work the same way, but send the day's total: **Find Health Samples** (type **Steps**,
-start date is today) → **Calculate Statistics → Sum** → POST
-`{"key": "steps", "value": <sum>, "unit": "steps", "recorded_at": "<today>T23:59:00+02:00"}`.
-Using a fixed end-of-day `recorded_at` makes reruns the same day deduplicate. If it runs more than
-once with different times, readers take the day's max anyway.
+**Steps** work the same way, but send each device's own daily total, never one sum across
+devices. The iPhone and the Mi Fitness band both count the same walking, so summing their
+samples double-counts (2026-12-02: 15,468 sent for an 11,471-step day). For each device:
+**Find Health Samples** (type **Steps**, start date is today, **Source is** that device) →
+**Calculate Statistics → Sum** → POST
+`{"key": "steps", "value": <sum>, "unit": "steps", "recorded_at": "<today>T23:59:00+02:00", "source": "iphone"}`
+(and again with `"source": "mi_fitness"`). Readings from different sources are stored side by
+side, and every reader takes the day's largest, so overlapping devices never add up. `source`
+is lowercase letters, digits and `_`. Using a fixed end-of-day `recorded_at` makes reruns the
+same day deduplicate (key + timestamp + source). If it runs more than once with different
+times, readers take the day's max anyway.
 
 **Backfilling missed days** (e.g. steps since 2026-10-14): Apple Health still has them. Run a
 variant of the Shortcut that repeats over each missing date and sends that day's sum with that
