@@ -47,7 +47,7 @@ from food_format import estimate_total as _estimate_total
 from food_format import food_log_content as _food_log_content
 from task_due import describe_due, parse_due
 from projects import ProjectWriter
-from tasks import TaskDue, TaskError, TaskWriter
+from tasks import TaskDue, TaskError, TaskStore, TaskWriter
 from threads import ThreadStore
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
@@ -731,6 +731,12 @@ def _apply_registry_defaults(estimate: dict, food_registry) -> dict:
     return {"items": merged, "total": _estimate_total(merged)}
 
 
+# "repeat <N | name> <rule>": the rule starts at the last rule word
+_REPEAT_RE = re.compile(
+    r"^repeat\s+(.+)\s+((?:every|daily|weekly|monthly|quarterly|yearly|annually"
+    r"|off|never|stop)\b.*)$",
+    re.IGNORECASE,
+)
 _NEXT_STEP_RE = re.compile(r"\s*(?:→|->|\bnext\s*:)\s*", re.IGNORECASE)
 
 
@@ -1790,6 +1796,52 @@ class TextRouter:
             return True
         return False
 
+    async def _try_repeat_command(self, text: str, reply) -> bool:
+        """`repeat 2 every 3 months`, `repeat mock OPI quarterly`, `repeat 2
+        off`. The task is a number on today's /agenda, or a part of an open
+        task's name that matches exactly one."""
+        m = _REPEAT_RE.match(text.strip())
+        if m is None:
+            return False
+        ref, every = m.group(1).strip(), m.group(2).strip()
+        if ref.isdigit():
+            open_items = self.agenda.get_open()
+            n = int(ref)
+            if n < 1 or n > len(open_items):
+                await reply(f"No open item #{n}.")
+                return True
+            task_id = open_items[n - 1]["id"]
+        else:
+            hits = [
+                t
+                for t in TaskStore(self.tasks.logs.db).all()
+                if t.status == "open" and ref.lower() in t.title.lower()
+            ]
+            if len(hits) != 1:
+                names = "; ".join(f'"{t.title}"' for t in hits[:5])
+                await reply(
+                    f'No open task matches "{ref}".'
+                    if not hits
+                    else f'"{ref}" matches {len(hits)} tasks ({names}). Be more specific.'
+                )
+                return True
+            task_id = hits[0].entry_id
+        try:
+            task = self.tasks.set_repeat(task_id, every, source="telegram")
+        except TaskError as e:
+            await reply(str(e))
+            return True
+        if task.rule is None:
+            await reply(f'"{task.title}" no longer repeats.')
+        else:
+            due = date.fromisoformat(task.due) if task.due else None
+            when = f", due {describe_due(due, self.tasks.today())}" if due else ""
+            await reply(
+                f'🔁 "{task.title}" repeats {task.rule.describe()}{when}. '
+                "Marking it done or missed brings the next one; dropping it ends it."
+            )
+        return True
+
     async def _try_task_command(self, text: str, lower: str, reply) -> bool:
         """Task changes on today's open agenda items, by their number in
         /agenda. Returns True if the message was one of these commands."""
@@ -1903,6 +1955,9 @@ class TextRouter:
             await reply(f"✏️ Item {n} updated.")
             return
 
+        # repeat <N | part of a task's name> every 3 months / … off
+        if await self._try_repeat_command(text, reply):
+            return
         # not today N / push N to <day> / drop N <reason> / note N <text>
         if await self._try_task_command(text, lower, reply):
             return

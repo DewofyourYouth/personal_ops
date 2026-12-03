@@ -340,6 +340,7 @@ def test_write_tools_registered_with_errors_readable(logs, writes):
         "drop_task",
         "add_task_note",
         "link_note",
+        "set_task_repeat",
         "log_food",
         "commit_plan",
         "record_override",

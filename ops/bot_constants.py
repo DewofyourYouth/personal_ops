@@ -41,6 +41,7 @@ HELP_SECTIONS = {
 <code>note &lt;N&gt; &lt;text&gt;</code> — 📝 add a note to it
 <code>waiting &lt;N&gt; on &lt;who/what&gt;</code> — blocked: off the agenda, nudged in 3 days
 /waiting — blocked tasks, with 🔓 Unblock (top of today) / ⏰ ask again later
+<code>repeat &lt;N or name&gt; every 3 months</code> — 🔁 recurring (daily / weekly / every sunday / … after done; <code>off</code> stops)
 /projects — projects, each with one next action (⚠️ = needs one)
 <code>new project &lt;name&gt; → &lt;first action&gt;</code> — start a project
 <code>next &lt;project&gt;: &lt;action&gt;</code> — set its next action

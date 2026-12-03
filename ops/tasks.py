@@ -26,6 +26,11 @@ op='status' and carry the status in the `status` column.
                 someone/something: off the actionable agenda until unblocked;
                 a nudge is sent from nudge_after on. Blocking again updates both
     unblock     {"note": str}            back on today's agenda, at the top
+    repeat      {"rule": {n, unit, …} | null}   a recurring task (recurrence.py);
+                null stops it. When an instance is done or missed, the next one
+                is a new #task entry (extra.repeats_from = "entry:N", with the
+                same rule) and the status event carries fields.repeat_next.
+                Dropping an instance ends the series.
 
 An op this code doesn't know is skipped, so an old reader never misreads a
 newer log. `TaskWriter` validates and writes all of these; MCP and Telegram
@@ -49,6 +54,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from location import current_tz
+from recurrence import Rule, anchored, first_due, next_due, parse_rule
 from task_due import parse_due
 
 TASK_STATUSES = ("open", "done", "missed", "dropped", "someday")
@@ -60,6 +66,7 @@ KNOWN_OPS = (
     "link_note",
     "block",
     "unblock",
+    "repeat",
 )
 DEFAULT_NUDGE_DAYS = 3
 
@@ -83,6 +90,9 @@ class Task:
     priority: bool = False  # unblocked: first on the agenda
     follows: str | None = None  # the task this is the next step of
     next_task: str | None = None  # the next step created when this closed
+    repeat: dict[str, Any] | None = None  # recurrence.Rule fields
+    repeats_from: str | None = None  # the instance this one repeats
+    repeat_next: str | None = None  # the instance created when this closed
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -128,7 +138,17 @@ class Task:
             out["follows"] = self.follows
         if self.next_task:
             out["next_task"] = self.next_task
+        if self.rule:
+            out["repeat"] = self.rule.describe()
+        if self.repeats_from:
+            out["repeats_from"] = self.repeats_from
+        if self.repeat_next:
+            out["repeat_next"] = self.repeat_next
         return out
+
+    @property
+    def rule(self) -> Rule | None:
+        return Rule.from_fields(self.repeat) if self.repeat else None
 
     @property
     def blocked(self) -> bool:
@@ -147,6 +167,7 @@ def new_task(entry: dict[str, Any]) -> Task:
     """A task as created: the entry's text, date and due date, nothing else."""
     extra = _json(entry.get("extra"))
     due, follows = extra.get("due"), extra.get("follows")
+    repeats_from = extra.get("repeats_from")
     return Task(
         entry_id=entry["id"],
         text=entry["content"],
@@ -154,6 +175,7 @@ def new_task(entry: dict[str, Any]) -> Task:
         source=entry.get("source") or "telegram",
         due=due if isinstance(due, str) else None,
         follows=follows if isinstance(follows, str) else None,
+        repeats_from=repeats_from if isinstance(repeats_from, str) else None,
     )
 
 
@@ -168,6 +190,7 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
             task.status_from = "event"
             task.status_date = (ev.get("ts") or "")[:10] or None
             task.next_task = fields.get("next") or task.next_task
+            task.repeat_next = fields.get("repeat_next") or task.repeat_next
             if task.status != "open":
                 task.waiting_on = task.blocked_since = task.nudge_after = None
                 task.priority = False
@@ -195,6 +218,9 @@ def apply_event(task: Task, ev: dict[str, Any]) -> None:
             task.waiting_on = task.blocked_since = task.nudge_after = None
             task.priority = True
             task.due = ev["ts"][:10]  # back on the agenda the day it's unblocked
+        case "repeat":
+            rule = fields.get("rule")
+            task.repeat = rule if isinstance(rule, dict) else None
         case _:
             return
     task.events.append({"op": op, "ts": ev["ts"], **fields})
@@ -380,7 +406,64 @@ class TaskWriter:
         if status == "dropped":
             return self.drop(task_id, note, source=source)
         task = self.get(task_id)
-        return self._write(task, "status", source, status=status, note=note[:500])
+        fields = self._repeat_next(task, status, source)
+        return self._write(
+            task, "status", source, status=status, note=note[:500], fields=fields
+        )
+
+    def _repeat_next(self, task: Task, status: str, source: str) -> dict[str, Any]:
+        """Closing an open repeating instance (done or missed) creates the
+        next one. Returns the status event's extra fields: {"repeat_next":
+        "entry:M"}, or {} when nothing repeats. Once per instance."""
+        rule = task.rule
+        if (
+            rule is None
+            or status not in ("done", "missed")
+            or task.status != "open"
+            or task.repeat_next
+        ):
+            return {}
+        today = self.today()
+        due = date.fromisoformat(task.due) if task.due else None
+        nxt = next_due(rule, due, today, today)
+        entry_id = self.logs.write(
+            "task",
+            task.title[:500],
+            extra={"due": nxt.isoformat(), "repeats_from": task.id},
+            source=source,
+        )
+        record(
+            self.logs, entry_id, "repeat", source=source, fields={"rule": task.repeat}
+        )
+        return {"repeat_next": f"entry:{entry_id}"}
+
+    def set_repeat(self, task_id: str | int, every: str | None, *, source: str) -> Task:
+        """Make an open task recur ("every 3 months", "weekly after done";
+        see recurrence.parse_rule), or stop it (None, "", "off", "never").
+        An undated task gets its first due date: today, or the next matching
+        weekday."""
+        task = self._open(task_id)
+        every = (every or "").strip()
+        if every.lower() in ("", "off", "never", "stop", "none"):
+            if task.repeat is None:
+                return task
+            return self._write(task, "repeat", source, fields={"rule": None})
+        try:
+            rule = parse_rule(every)
+        except ValueError as e:
+            raise TaskError(str(e)) from None
+        due = date.fromisoformat(task.due) if task.due else None
+        if due is None or rule.weekday is not None and due.weekday() != rule.weekday:
+            due = first_due(rule, self.today())
+            record(
+                self.logs,
+                task.entry_id,
+                "reschedule",
+                source=source,
+                fields={"due": due.isoformat()},
+            )
+        rule = anchored(rule, due)
+        return self._write(task, "repeat", source, fields={"rule": rule.as_fields()})
 
     def complete(
         self,
@@ -399,7 +482,7 @@ class TaskWriter:
         if task.status == "done":
             raise TaskError(f"{task.id} is already done.")
         nxt = None
-        fields: dict[str, Any] = {}
+        fields: dict[str, Any] = self._repeat_next(task, "done", source)
         next_step = (next_step or "").strip()
         if next_step:
             due = next_due or parse_due(next_step, self.today())[0]
@@ -418,7 +501,7 @@ class TaskWriter:
             note=(outcome or "").strip()[:500],
             fields=fields,
         )
-        if fields:
+        if "next" in fields:
             nxt = self.get(fields["next"])
         return done, nxt
 

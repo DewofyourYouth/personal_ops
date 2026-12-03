@@ -586,6 +586,17 @@ class OpsWrites:
             "09:00 from nudge_after (default in 3 days) until it's unblocked",
         )
 
+    def set_task_repeat(self, task_id: str, every: str) -> dict[str, Any]:
+        return self._task_write(
+            self.tasks.set_repeat,
+            task_id,
+            every,
+            assumption="the next instance is created when this one is marked "
+            "done or missed (a new task, due by the rule); dropping an instance "
+            "ends the series; an undated task was given today (or the named "
+            "weekday) as its first due date",
+        )
+
     def unblock_task(self, task_id: str, note: str = "") -> dict[str, Any]:
         return self._task_write(
             self.tasks.unblock,

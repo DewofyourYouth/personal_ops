@@ -23,7 +23,7 @@ import os
 from datetime import date
 from pathlib import Path
 
-from tasks import Task, TaskStore, on_agenda, record
+from tasks import Task, TaskStore, TaskWriter, on_agenda, record
 
 
 def _key(text: str) -> str:
@@ -39,6 +39,7 @@ def _item(task: Task, day: date) -> dict:
         "due": task.due,
         "late": bool(task.due and task.due < day.isoformat()),
         "priority": task.priority,
+        "repeat": task.rule.describe() if task.rule else None,
     }
 
 
@@ -194,7 +195,10 @@ class Agenda:
         a button on a message from before the switch)."""
         if TaskStore(self.logs.db).get(f"entry:{item_id}") is None:
             return False
-        record(self.logs, item_id, "status", status=status, note=note, source=source)
+        # through TaskWriter, so a repeating task gets its next instance
+        TaskWriter(self.logs, self._today).set_status(
+            item_id, status, note, source=source
+        )
         return True
 
     # --- planner support (unchanged behaviour) ---
