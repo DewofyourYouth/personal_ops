@@ -3,9 +3,18 @@
 A project is an outcome bigger than one task ("Book the Levantine OPI").
 It's stored as append-only `project_events` (JSONL first, replayed by uid):
 
-    create       {"name", "outcome"}            a new project, status active
+    create       {"name", "outcome", "kind"?, "site"?}   a new project, active
     next_action  {"task": "entry:N"}            this task is the next action
     status       {"status", "reason"}           active | someday | done | dropped
+    stage        {"stage", "url"?}              content only (commit 9)
+    note         {"text"}                       a note on the project
+    link_note    {"entry_id"}                   an existing #note attached
+
+Content (commit 9). A piece of writing is a project with kind "content": the
+same one-next-action model, plus a stage, idea → outline → draft →
+published, and the notes that belong to it. Publishing marks it done. An
+idea can sit without a next action (it's a pool of ideas, not stalled); an
+outline or draft without an open next action is stalled like any project.
 
 The current next action is derived, never stored twice. Start from the last
 task set with `next_action` and follow its close-the-loop chain
@@ -30,6 +39,8 @@ from location import current_tz
 from tasks import Task, TaskError, TaskStore
 
 PROJECT_STATUSES = ("active", "someday", "done", "dropped")
+PROJECT_KINDS = ("project", "content")
+CONTENT_STAGES = ("idea", "outline", "draft", "published")
 
 
 def slug(name: str) -> str:
@@ -47,12 +58,17 @@ class Project:
     set_actions: list[str] = field(default_factory=list)  # entry ids, in order
     next_action: Task | None = None  # derived: end of the chain
     tasks: list[str] = field(default_factory=list)  # every task in the chains
+    kind: str = "project"  # or "content"
+    site: str = ""  # content: where it will be published
+    stage: str | None = None  # content: idea | outline | draft | published
+    url: str = ""  # content: where it was published
+    notes: list[dict[str, Any]] = field(default_factory=list)  # {ts, text[, entry_id]}
 
     @property
     def stalled(self) -> bool:
-        return self.status == "active" and (
-            self.next_action is None or self.next_action.status != "open"
-        )
+        if self.status != "active" or self.stage == "idea":
+            return False
+        return self.next_action is None or self.next_action.status != "open"
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -67,6 +83,14 @@ class Project:
         }
         if self.status_reason:
             out["status_reason"] = self.status_reason
+        if self.kind == "content":
+            out |= {"kind": "content", "stage": self.stage}
+            if self.site:
+                out["site"] = self.site
+            if self.url:
+                out["url"] = self.url
+        if self.notes:
+            out["notes"] = self.notes
         return out
 
 
@@ -96,17 +120,37 @@ def fold(events: list[dict[str, Any]], tasks: list[Task]) -> list[Project]:
         pid, fields = ev["project_id"], _json(ev.get("fields"))
         match ev["op"]:
             case "create":
+                kind = fields.get("kind", "project")
                 projects[pid] = Project(
                     id=pid,
                     name=fields.get("name", pid),
                     outcome=fields.get("outcome", ""),
                     created=ev["ts"][:10],
+                    kind=kind,
+                    site=fields.get("site", ""),
+                    stage="idea" if kind == "content" else None,
                 )
             case "next_action" if pid in projects:
                 projects[pid].set_actions.append(fields.get("task", ""))
             case "status" if pid in projects:
                 projects[pid].status = fields.get("status", "active")
                 projects[pid].status_reason = fields.get("reason", "")
+            case "stage" if pid in projects:
+                p = projects[pid]
+                p.stage = fields.get("stage", p.stage)
+                p.url = fields.get("url") or p.url
+                if p.stage == "published":
+                    p.status, p.status_reason = "done", "published"
+                elif p.status_reason == "published":  # moved back from published
+                    p.status, p.status_reason = "active", ""
+            case "note" if pid in projects:
+                projects[pid].notes.append(
+                    {"ts": ev["ts"], "text": fields.get("text", "")}
+                )
+            case "link_note" if pid in projects:
+                projects[pid].notes.append(
+                    {"ts": ev["ts"], "entry_id": fields.get("entry_id"), "text": ""}
+                )
     by_id = {t.id: t for t in tasks}
     for p in projects.values():
         seen: list[str] = []
@@ -131,7 +175,20 @@ class ProjectStore:
                 "SELECT id, ts, project_id, op, fields FROM project_events ORDER BY id"
             )
         ]
-        return fold(events, TaskStore(self.db).all())
+        projects = fold(events, TaskStore(self.db).all())
+        self._fill_linked_notes(projects)
+        return projects
+
+    def _fill_linked_notes(self, projects: list[Project]) -> None:
+        """Each linked note gets the note's current (corrected) text."""
+        linked = [n for p in projects for n in p.notes if n.get("entry_id")]
+        if not linked:
+            return
+        ids = sorted({int(n["entry_id"]) for n in linked})
+        rows = [r for i in ids if (r := self.db.raw_entry_by_id(i)) is not None]
+        text = {e["id"]: e["content"] for e in self.db.effective_entries(rows)}
+        for n in linked:
+            n["text"] = text.get(int(n["entry_id"]), "(note retracted)")
 
     def find(self, ref: str) -> Project | None:
         """By id ("project:<slug>"), exact name, or a unique name substring."""
@@ -177,6 +234,12 @@ class ProjectWriter:
             raise TaskError(f"No project matches {ref!r}. See list_projects.")
         return p
 
+    def _content(self, ref: str) -> Project:
+        p = self._get(ref)
+        if p.kind != "content":
+            raise TaskError(f"{p.id} is a project, not a content piece.")
+        return p
+
     def _task_for(self, next_action: str, source: str) -> str:
         """An open task id for `next_action`: the task itself, or a new one."""
         na = (next_action or "").strip()
@@ -192,8 +255,18 @@ class ProjectWriter:
         return f"entry:{self.logs.write('task', na[:500], source=source)}"
 
     def create(
-        self, name: str, outcome: str, next_action: str, *, source: str
+        self,
+        name: str,
+        outcome: str,
+        next_action: str,
+        *,
+        source: str,
+        kind: str = "project",
+        site: str = "",
     ) -> Project:
+        """A project needs its next action now; a content idea may wait."""
+        if kind not in PROJECT_KINDS:
+            raise TaskError(f"Unknown kind {kind!r}. Use project or content.")
         name = (name or "").strip()
         if not name:
             raise TaskError("The project needs a name.")
@@ -202,15 +275,53 @@ class ProjectWriter:
             raise TaskError(f"Can't make an id from {name!r}; use letters or digits.")
         if any(p.id == pid for p in ProjectStore(self.logs.db).all()):
             raise TaskError(f"{pid} already exists.")
-        task_id = self._task_for(next_action, source)
-        self._event(
-            pid,
-            "create",
-            {"name": name[:200], "outcome": (outcome or "").strip()[:500]},
-            source,
-        )
-        self._event(pid, "next_action", {"task": task_id}, source)
+        wants_action = kind == "project" or (next_action or "").strip()
+        task_id = self._task_for(next_action, source) if wants_action else None
+        fields = {"name": name[:200], "outcome": (outcome or "").strip()[:500]}
+        if kind == "content":
+            fields |= {"kind": "content", "site": (site or "").strip()[:100]}
+        self._event(pid, "create", fields, source)
+        if task_id:
+            self._event(pid, "next_action", {"task": task_id}, source)
         return self._get(pid)
+
+    def set_stage(self, ref: str, stage: str, url: str = "", *, source: str) -> Project:
+        """Move a content piece to idea | outline | draft | published.
+        Published marks it done (with the URL, if given)."""
+        stage = (stage or "").strip().lower()
+        if stage not in CONTENT_STAGES:
+            raise TaskError(
+                f"Unknown stage {stage!r}. Use one of: {', '.join(CONTENT_STAGES)}."
+            )
+        p = self._content(ref)
+        fields = {"stage": stage}
+        if (url or "").strip():
+            fields["url"] = url.strip()[:500]
+        self._event(p.id, "stage", fields, source)
+        return self._get(p.id)
+
+    def add_note(self, ref: str, text: str, *, source: str) -> Project:
+        text = (text or "").strip()
+        if not text:
+            raise TaskError("The note is empty.")
+        if len(text) > 4000:
+            raise TaskError(f"The note is {len(text)} characters; the maximum is 4000.")
+        p = self._get(ref)
+        self._event(p.id, "note", {"text": text}, source)
+        return self._get(p.id)
+
+    def link_note(self, ref: str, note_entry_id: int, *, source: str) -> Project:
+        """Attach an existing #note entry. Linking it again is a no-op."""
+        p = self._get(ref)
+        db = self.logs.db
+        row = db.raw_entry_by_id(note_entry_id)
+        eff = db.effective_entries([row]) if row is not None else []
+        if not eff or eff[0]["tag"] != "note":
+            raise TaskError(f"entry:{note_entry_id} is not a #note entry.")
+        if any(n.get("entry_id") == note_entry_id for n in p.notes):
+            return p
+        self._event(p.id, "link_note", {"entry_id": note_entry_id}, source)
+        return self._get(p.id)
 
     def set_next_action(self, ref: str, next_action: str, *, source: str) -> Project:
         p = self._get(ref)

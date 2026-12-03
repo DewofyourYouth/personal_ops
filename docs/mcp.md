@@ -891,3 +891,45 @@ bedtime)` picks open tasks on today's agenda inside their window →
 `TaskHandlers.send_timed` skips markers already in today's reminded file,
 sends, records the marker → a button → `TaskWriter.set_status` / `defer`
 (a done/missed repeat brings the next instance).
+
+## Tasks rebuild: content area (commit 9)
+
+A piece of writing is a **project with `kind: "content"`**, not a new
+domain: it reuses the one-next-action model (commit 5), so finishing its next
+action with "done N: … → <next step>" moves it on, and the weekly review
+already sees it. On top of that it has:
+
+- a **stage**, as a project event `stage {stage, url?}`: idea → outline →
+  draft → published. New pieces start as ideas. Published marks the piece
+  done (status reason "published"); moving it back reopens it.
+- **notes kept together**: project events `note {text}` and
+  `link_note {entry_id}` (an existing #note, shown with its current,
+  corrected text). Plain projects can have notes too.
+- **stalled** is relaxed for ideas: an idea can wait without a next action
+  (it's a pool of ideas). From outline on, a piece with no open next action is
+  stalled like any project.
+
+MCP: `create_content(title, site, next_action, outcome)`,
+`set_content_stage(content, stage, url)`, `add_project_note(project, text |
+note_id)`; `list_projects(kind="content")` lists pieces with `stage`, `site`,
+`url` and `notes`.
+
+Telegram: `/content` (✍️ drafts, 🗂 outlines, 💡 ideas, with next action and
+note count); `new post <title>` (optionally `→ <first step>`);
+`post <name>: outline | draft | published <url>`; `post <name>: note <text>`;
+`next <name>: <step>` as for projects. `/projects` now lists only projects.
+A "post …:" message that names no piece goes through as a normal message.
+
+Migration (`ops/migrate_content.py`, dry run by default, `--apply` to write,
+safe to re-run, append-only): the Rav Tzadok explainer (task #4029 as its
+next action, notes #4030–4034 and #4036) and the Personal Ops post (#4028,
+dewofyouryouth). Task #4035 (find Benamozegh's book) stays a separate task,
+as note #4036 decided.
+
+The "Writing output" habit stays in Habitify (single source of truth); moving
+a piece on doesn't tick it.
+
+Data flow: Telegram or MCP → `ProjectWriter` (`create(kind="content")`,
+`set_stage`, `add_note`, `link_note`) → `project_event` JSONL line + SQLite
+row → `projects.fold` (+ linked note text) → `/content`, `list_projects`, the
+weekly review.
