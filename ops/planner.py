@@ -10,24 +10,19 @@ from insights import KINDS as INSIGHT_KINDS
 from insights import Insights
 from location import current_tz
 from logs import Logs
+from schedule import day_type_for
 from weekly_goals import WeeklyGoals
 from weight import Weight
 
 
 def _day_type_for(d: date) -> str:
-    day = d.weekday()
-    if day in (0, 2, 4):
-        return "Haki development day (Mon/Wed/Fri)"
-    elif day in (1, 3):
-        return "Job search day (Tue/Thu)"
-    elif day == 6:
-        return "Sunday (marketability / independent income day)"
-    else:  # Saturday
-        return "Shabbat"
+    """Thin alias kept for existing callers; the schedule now lives in
+    schedule.json in the context dir — see ops/schedule.py."""
+    return day_type_for(d)
 
 
-def day_type() -> str:
-    return _day_type_for(date.today())
+def day_type(d: date | None = None) -> str:
+    return _day_type_for(d or date.today())
 
 
 _SQL_WRITE_KEYWORDS = re.compile(
@@ -540,7 +535,7 @@ class Planner:
         tomorrow = d + timedelta(days=1)
         earliest = self.logs.earliest_log_date()
         now_il = datetime.now(current_tz())
-        user_content = f"Date: {d} ({day_type()}). Current time: {now_il.strftime('%H:%M')} Israel time.\n"
+        user_content = f"Date: {d} ({day_type(d)}). Current time: {now_il.strftime('%H:%M')} Israel time.\n"
         user_content += f"Tomorrow: {tomorrow.strftime('%A')} {tomorrow} ({_day_type_for(tomorrow)}).\n"
         earliest_habit = self.logs.earliest_habit_date()
         if earliest:
@@ -609,8 +604,10 @@ class Planner:
                         "The agenda for the day (if provided) shows exactly what was planned and whether it was done or missed. "
                         "The Improve section must only reference things that were actually on the agenda and missed, or things explicitly logged as problems. "
                         "Do not flag the absence of something that was never on today's agenda — that is not a miss, it simply was not planned for today. "
-                        "Each day type has different responsibilities: Haki work belongs on Mon/Wed/Fri, job search on Tue/Thu, "
-                        "marketability/income on Sunday. Do not critique the absence of one day type's work on a different day type.\n\n"
+                        "The day type for today and tomorrow is given in the user message and is authoritative — it already "
+                        "reflects any schedule changes, pauses, or hiatuses. Do not assume a fixed weekly pattern, and never "
+                        "suggest work for a day type that isn't the one stated. Do not critique the absence of one day type's "
+                        "work on a different day type.\n\n"
                         "Shabbat (Saturday) is intentionally offline — habits are never tracked on Shabbat. "
                         "The maximum possible habit logging frequency is 6 days per week, not 7. "
                         "Never flag Shabbat as a missed logging day.\n\n"
@@ -685,7 +682,7 @@ class Planner:
         client = anthropic.AsyncAnthropic(max_retries=2)
         d = target_date or date.today()
         now_il = datetime.now(current_tz())
-        user_content = f"Date: {d} ({day_type()}). Current time: {now_il.strftime('%H:%M')} Israel time.\n"
+        user_content = f"Date: {d} ({day_type(d)}). Current time: {now_il.strftime('%H:%M')} Israel time.\n"
         agenda_text = self.logs.read_agenda_as_text(d)
         if agenda_text:
             user_content += f"\nAgenda (planned + status):\n{agenda_text}\n"
